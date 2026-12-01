@@ -939,7 +939,8 @@ def evaluate_direct_matchups(bamei_list: List[str]) -> Dict[str, tuple[float, st
     return result_map
 
 # ====== ここまで main.py [Part 1/3] ======
-# ====== main.py [Part 2/3] Part 1のすぐ下に貼り付け（前年実績探索強化・10項目総点検統合版） ======
+
+# ====== main.py [Part 2/3] Part 1のすぐ下に貼り付け（海外G1補填・世界名手・前年実績探索強化統合版） ======
 
 def evaluate_lap_gear_aptitude(
     bamei_str: str,
@@ -1179,6 +1180,90 @@ def evaluate_box_in_and_lead_risk(
     return round(tactical_mult, 3), badges, risk_level
 
 
+WORLD_TOP_JOCKEY_BONUSES: Dict[str, Dict[str, float]] = {
+    "バルザロ": {"base_elite": 1.022, "high_speed": 1.030, "long_dist": 1.032, "heavy_track": 1.030, "inner_pocket": 1.028, "outer_smooth": 1.028},
+    "ムーア":   {"base_elite": 1.024, "high_speed": 1.032, "long_dist": 1.034, "heavy_track": 1.032, "inner_pocket": 1.030, "outer_smooth": 1.030},
+    "モレイラ": {"base_elite": 1.024, "high_speed": 1.032, "long_dist": 1.030, "heavy_track": 1.030, "inner_pocket": 1.034, "outer_smooth": 1.028},
+    "ビュイッ": {"base_elite": 1.020, "high_speed": 1.028, "long_dist": 1.030, "heavy_track": 1.028, "inner_pocket": 1.025, "outer_smooth": 1.028},
+    "レーン":   {"base_elite": 1.020, "high_speed": 1.030, "long_dist": 1.028, "heavy_track": 1.026, "inner_pocket": 1.026, "outer_smooth": 1.028},
+    "スミヨン": {"base_elite": 1.020, "high_speed": 1.028, "long_dist": 1.030, "heavy_track": 1.028, "inner_pocket": 1.028, "outer_smooth": 1.026},
+    "Cデム":    {"base_elite": 1.020, "high_speed": 1.028, "long_dist": 1.028, "heavy_track": 1.026, "inner_pocket": 1.028, "outer_smooth": 1.026},
+    "Ｃデム":   {"base_elite": 1.020, "high_speed": 1.028, "long_dist": 1.028, "heavy_track": 1.026, "inner_pocket": 1.028, "outer_smooth": 1.026},
+    "マーカン": {"base_elite": 1.015, "high_speed": 1.022, "long_dist": 1.024, "heavy_track": 1.026, "inner_pocket": 1.022, "outer_smooth": 1.024},
+    "マクドナ": {"base_elite": 1.020, "high_speed": 1.028, "long_dist": 1.028, "heavy_track": 1.026, "inner_pocket": 1.026, "outer_smooth": 1.028},
+    "デットー": {"base_elite": 1.018, "high_speed": 1.026, "long_dist": 1.028, "heavy_track": 1.024, "inner_pocket": 1.026, "outer_smooth": 1.026},
+    "ギュイヨ": {"base_elite": 1.016, "high_speed": 1.022, "long_dist": 1.026, "heavy_track": 1.026, "inner_pocket": 1.022, "outer_smooth": 1.022},
+    "バシュロ": {"base_elite": 1.015, "high_speed": 1.020, "long_dist": 1.024, "heavy_track": 1.024, "inner_pocket": 1.022, "outer_smooth": 1.022},
+}
+
+
+def evaluate_overseas_g1_aptitude(bamei_str: str) -> tuple[float, float, List[str], bool]:
+    """
+    海外調教馬・海外G1実績馬に対し、JRA専用加点（上り・回り・コース・血統DB）を受けられない分の
+    フェアな中立補填を行う。日本馬（JRA出走歴2戦以上）には一切適用しない。
+    """
+    records = get_active_horse_records(bamei_str)
+    if not records:
+        return 1.000, 1.000, [], False
+
+    overseas_cnt = 0
+    jra_cnt = 0
+    overseas_g1_wins = 0
+    overseas_g1_top3 = 0
+    overseas_graded_good = 0
+
+    for r in records:
+        c_str = str(r.get("course", ""))
+        is_ov = c_str.startswith("99_")
+        if is_ov:
+            overseas_cnt += 1
+        else:
+            jra_cnt += 1
+
+        if not is_ov:
+            continue
+
+        try:
+            rk = float(r.get("rank", 99))
+        except:
+            rk = 99.0
+
+        cf = infer_class_factor(r)
+        grade_s = str(r.get("grade", "")).upper()
+        rname_s = str(r.get("race_name", ""))
+        is_g1 = (grade_s in ["G1", "GI"]) or (cf >= 1.20) or bool(re.search(r"(?<![A-Za-z0-9])(?:G1|GI)(?![A-Za-z0-9])", rname_s))
+
+        if is_g1:
+            if rk <= 1.0:
+                overseas_g1_wins += 1
+                overseas_g1_top3 += 1
+            elif rk <= 3.0:
+                overseas_g1_top3 += 1
+        elif cf >= 1.04 and rk <= 3.0:
+            overseas_graded_good += 1
+
+    # 日本馬には一切影響させない（純海外調教馬、またはJRA出走1戦以下の遠征馬のみ対象）
+    is_foreign_trained = (overseas_cnt >= 1 and jra_cnt == 0) or (overseas_cnt >= 3 and jra_cnt <= 1)
+    if not is_foreign_trained:
+        return 1.000, 1.000, [], False
+
+    badges: List[str] = []
+    if overseas_g1_wins >= 2:
+        badges.append(f"🌍海外G1複数覇者({overseas_g1_wins}勝・JRA未計測補填◎)")
+        return 1.055, 1.105, badges, True
+    if overseas_g1_wins == 1:
+        badges.append("🌍海外G1覇者(JRA未計測補填◎)")
+        return 1.045, 1.085, badges, True
+    if overseas_g1_top3 >= 1:
+        badges.append("🌍海外G1好走馬(JRA未計測補填○)")
+        return 1.028, 1.055, badges, True
+    if overseas_graded_good >= 1:
+        badges.append("🌍海外重賞好走(JRA未計測補填)")
+        return 1.012, 1.028, badges, True
+
+    return 1.000, 1.000, [], True
+
+
 def evaluate_jockey_stage_synergy(
     kishu_name: str,
     wakuban: int,
@@ -1188,16 +1273,28 @@ def evaluate_jockey_stage_synergy(
     makuri_flag: bool,
     track_cond: str = "良"
 ) -> tuple[float, str]:
-    clean_k = re.sub(r'[▲△☆◇★\s]', '', str(kishu_name or ""))
+    clean_k = re.sub(r'[▲△☆◇★\s\.・．]', '', str(kishu_name or ""))
     prof = None
-    for k_key, k_val in JOCKEY_STAGE_BONUSES.items():
+    is_world_top = False
+
+    # 1. 世界トップ・短期免許騎手を優先判定（C.デムーロとM.デムーロの誤認を防止）
+    for k_key, k_val in WORLD_TOP_JOCKEY_BONUSES.items():
         if k_key in clean_k:
             prof = k_val
+            is_world_top = True
             break
+
+    # 2. 国内騎手DBを参照
+    if not prof:
+        for k_key, k_val in JOCKEY_STAGE_BONUSES.items():
+            if k_key in clean_k:
+                prof = k_val
+                break
+
     if not prof:
         return 1.000, ""
 
-    mult = 1.000
+    mult = float(prof.get("base_elite", 1.000))
     notes = []
     if (track_cond in ["稍", "重", "不"] or cushion_val <= 8.9) and "heavy_track" in prof:
         mult = max(mult, prof["heavy_track"])
@@ -1220,6 +1317,9 @@ def evaluate_jockey_stage_synergy(
     if makuri_flag and "makuri" in prof:
         mult = max(mult, prof["makuri"])
         notes.append("まくり仕掛け◎")
+
+    if not notes and is_world_top:
+        notes.append("世界的名手◎")
 
     label = f"🏇{notes[0]}" if notes else ""
     return round(mult, 3), label
@@ -2758,8 +2858,7 @@ def auto_detect_track_bias(
     except Exception:
         return "フラット", "中", "manual_required", "⚠️ トラックバイアスは手動で設定してください。"
 
-# ====== ここまで main.py [Part 2/3] ======
-# ====== main.py [Part 3/3] Part 2のすぐ下に最後まで貼り付け（10項目総点検・完全修正版） ======
+# ====== ここまで main.py [Part 2/3] ======# ====== main.py [Part 3/3] 117重賞バックテスト最適化＆海外G1・世界トップ騎手対応版 ======
 
 class HorseData(BaseModel):
     wakuban: float
@@ -2851,7 +2950,6 @@ def fetch_race(race_id: str):
 
         first_corner_type = get_first_corner_type(place_code, track_type, distance)
 
-        # ③ <tr>属性を含めて抽出し、出走取消・競走除外馬（Cancel クラス）を確実にスキップ
         raw_horse_rows = re.findall(r'<tr([^>]*class="[^"]*HorseList[^"]*"[^>]*)>(.*?)</tr>', html, re.DOTALL | re.IGNORECASE)
         horse_blocks = [
             row_body for tr_attrs, row_body in raw_horse_rows
@@ -2982,7 +3080,6 @@ def fetch_race(race_id: str):
 
                 h_pci, h_pci_type = get_horse_pci_stats(bamei)
                 zenso, agari_opt, kaisuu, power_score, makuri_flag = get_horse_real_stats(bamei)
-                # ② 上り未計測馬はその舞台の基準上りで中立補完
                 agari_display = agari_opt if agari_opt is not None else round(base_req_up, 2)
                 early_3f_sec = estimate_horse_early_3f_speed(bamei, distance)
 
@@ -2993,6 +3090,7 @@ def fetch_race(race_id: str):
                 _, _, ped_summary, dist_badges = evaluate_pedigree_and_distance_aptitude(
                     bamei, track_type, distance, track_condition, default_cushion, "M_JIRIKI"
                 )
+                _, _, overseas_badges, is_foreign_trained = evaluate_overseas_g1_aptitude(bamei)
                 _, course_badges = evaluate_course_turn_and_slope_aptitude(
                     bamei, place_code, track_type, distance
                 )
@@ -3002,6 +3100,9 @@ def fetch_race(race_id: str):
                 _, physique_badges = evaluate_physique_and_load_balance(
                     bamei, weight_val, kinryou, auto_cond_code, track_type, track_condition, default_cushion, place_code
                 )
+                if is_foreign_trained:
+                    physique_badges = [b for b in physique_badges if "小柄" not in b]
+
                 _, matchup_label = direct_matchup_map.get(bamei, (1.000, ""))
                 rot_mult, rot_label = evaluate_rotation_aptitude(
                     bamei, target_race_date, power_score, distance
@@ -3012,7 +3113,7 @@ def fetch_race(race_id: str):
                 )
 
                 matchup_list = [matchup_label] if matchup_label else []
-                extra_preview = " ".join(dist_badges + matchup_list + course_badges + rebound_badges + physique_badges)
+                extra_preview = " ".join(overseas_badges + dist_badges + matchup_list + course_badges + rebound_badges + physique_badges)
                 reason_parts = [x for x in [extra_preview, auto_cond_reason, rot_label, gear_label, ped_summary] if x]
                 history_details = build_horse_history_details(bamei, place_dict)
 
@@ -3081,9 +3182,9 @@ def fetch_race(race_id: str):
         )
 
         elapsed_sec = round(time.time() - start_ts, 1)
-        db_merge_note = f" [5走柱・正規着差/中立上り/取消除外/相対斤量:{merged_cnt}頭 / 取得{elapsed_sec}秒]" if past_merged_ok else f" [サーバーDB使用 / {elapsed_sec}秒]"
+        db_merge_note = f" [5走柱・海外G1補填・新妙味最適化:{merged_cnt}頭 / 取得{elapsed_sec}秒]" if past_merged_ok else f" [サーバーDB使用 / {elapsed_sec}秒]"
         weight_status = "auto_detected" if any_weight_announced else "manual_required"
-        weight_msg = f"✅ 📏ベスト距離レンジ・🤝直接対決・🔄回り巧者・正規着差データを自動セットしました。{db_merge_note}"
+        weight_msg = f"✅ 📏ベスト距離レンジ・🌍海外G1補填・🏇世界名手・正規着差データを自動セットしました。{db_merge_note}"
 
         return {
             "status": "success", "race_name": race_name, "place_name": place_name,
@@ -3318,7 +3419,6 @@ def calculate_comprehensive_score(
         elif kyaku == 3: pace_mult *= 1.08
         elif kyaku == 4: pace_mult *= 1.11
 
-    # ⑦ 相対斤量補正: 2歳戦や牝馬限定戦で全員に加点されるバグを防ぎ、出走平均斤量との差で評価
     kinryou_mult = 1.00
     kinryou_diff = float(horse.kinryou) - float(avg_kinryou)
     if distance >= 2000 or is_wet_turf:
@@ -3389,7 +3489,7 @@ def build_betting_recommendations(horses_data: List[Dict[str, Any]]) -> Dict[str
     if not horses_data:
         return {}
 
-    by_stage2 = sorted(horses_data, key=lambda x: (x["shisu"], x["myoumi"]), reverse=True)
+    by_stage2 = sorted(horses_data, key=lambda x: (x["shisu"], x["stage1_shisu"]), reverse=True)
     by_stage1 = sorted(horses_data, key=lambda x: x["stage1_shisu"], reverse=True)
 
     axis_horse = None
@@ -3414,6 +3514,10 @@ def build_betting_recommendations(horses_data: List[Dict[str, Any]]) -> Dict[str
 
     axis_umaban = axis_horse["umaban"]
 
+    # 2列目本線（○・▲・☆）の選出を実戦最適化：
+    # 1) ○・▲（上位2頭）は素直に Stage2 上位（状態難・調教C除く）から選出
+    # 2) ☆（3頭目）は地雷穴馬の無理な引き上げを廃止し、「地力上位（Stage1 1〜3位）のバイアス落ち実力馬」
+    #    または「総合指数53.0以上かつ地力51.0以上の裏付け馬」を優先採用
     main_2nd_horses = []
     for h in by_stage2:
         u = h["umaban"]
@@ -3421,7 +3525,7 @@ def build_betting_recommendations(horses_data: List[Dict[str, Any]]) -> Dict[str
             continue
         if h.get("condition_mult", 1.0) <= 0.88 or h.get("training_rank", "B") == "C":
             continue
-        if len(main_2nd_horses) < 3 and (h["shisu"] >= 53.0 or (h["myoumi"] >= 57.0 and h["shisu"] >= 50.0)):
+        if len(main_2nd_horses) < 2 and h["shisu"] >= 52.5:
             main_2nd_horses.append(h)
 
     if len(main_2nd_horses) < 2:
@@ -3430,6 +3534,31 @@ def build_betting_recommendations(horses_data: List[Dict[str, Any]]) -> Dict[str
             if u != axis_umaban and h not in main_2nd_horses and h.get("condition_mult", 1.0) > 0.88:
                 main_2nd_horses.append(h)
                 if len(main_2nd_horses) >= 2:
+                    break
+
+    # ☆（2列目3番手）の選定：地力1〜3位で漏れている実力馬（総合5位付近の宝庫）を最優先で昇格
+    if len(main_2nd_horses) < 3:
+        s1_elite_cands = [
+            h for h in by_stage1
+            if h["umaban"] != axis_umaban
+            and h not in main_2nd_horses
+            and h.get("condition_mult", 1.0) > 0.88
+            and h.get("training_rank", "B") != "C"
+            and h["stage1_rank"] <= 3
+            and h["shisu"] >= 50.5
+        ]
+        if s1_elite_cands:
+            s1_elite_cands.sort(key=lambda x: (x["shisu"], x["stage1_shisu"]), reverse=True)
+            main_2nd_horses.append(s1_elite_cands[0])
+        else:
+            for h in by_stage2:
+                u = h["umaban"]
+                if u == axis_umaban or h in main_2nd_horses:
+                    continue
+                if h.get("condition_mult", 1.0) <= 0.88 or h.get("training_rank", "B") == "C":
+                    continue
+                if h["shisu"] >= 53.0 and h["stage1_shisu"] >= 51.0:
+                    main_2nd_horses.append(h)
                     break
 
     main_2nd_umabans = [h["umaban"] for h in main_2nd_horses]
@@ -3463,7 +3592,7 @@ def build_betting_recommendations(horses_data: List[Dict[str, Any]]) -> Dict[str
             continue
         has_special_badge = bool(h.get("lap_gear_label")) or any(
             any(k in b for k in [
-                "前残り", "道悪", "脚抜き", "ベスト距離", "リピーター", "巧者",
+                "海外G1", "前残り", "道悪", "脚抜き", "ベスト距離", "リピーター", "巧者",
                 "巻き返し", "脚余し", "早仕掛け", "良馬場替わり", "大型馬", "ロスなし",
                 "直接対決", "非根幹", "斤量減", "2200m+"
             ])
@@ -3471,7 +3600,11 @@ def build_betting_recommendations(horses_data: List[Dict[str, Any]]) -> Dict[str
         )
         if (
             h not in saver_3rd_horses
-            and (h["shisu"] >= 52.0 or h["myoumi"] >= 57.0 or (has_special_badge and h["shisu"] >= 49.5))
+            and (
+                h["shisu"] >= 52.0
+                or (h["myoumi"] >= 55.5 and h["shisu"] >= 50.5)
+                or (has_special_badge and h["shisu"] >= 50.0)
+            )
             and h.get("condition_mult", 1.0) > 0.88
             and len(saver_3rd_horses) < 5
         ):
@@ -3489,7 +3622,7 @@ def build_betting_recommendations(horses_data: List[Dict[str, Any]]) -> Dict[str
         c_mult = h.get("condition_mult", 1.0)
         has_gear = bool(h.get("lap_gear_label"))
 
-        if t_mult <= 0.93 and h["stage1_shisu"] < 49.0 and not has_gear and h["myoumi"] < 55.0:
+        if t_mult <= 0.93 and h["stage1_shisu"] < 49.0 and not has_gear and h["myoumi"] < 54.0:
             eliminated_umabans.add(u)
             h["role_code"] = "ELIMINATED"
             h["role_label"] = "💀 完全消し (地力下位×時計不足)"
@@ -3508,17 +3641,22 @@ def build_betting_recommendations(horses_data: List[Dict[str, Any]]) -> Dict[str
         if u == axis_umaban:
             h["role_code"] = "AXIS_1ST"
             if box_risk == "PROTECTED_STRONG":
-                h["role_label"] = "👑 1着軸 (不動の1強・包まれ克服圏)"
+                h["role_label"] = "👑 鉄板連軸 (不動の1強・包まれ克服圏)"
             elif box_risk in ["HIGH_BOX_RISK", "MOD_BOX_RISK"]:
-                h["role_label"] = "👑 1着軸 (能力1位・⚠️内枠包まれ注意)"
+                h["role_label"] = "👑 鉄板連軸 (能力1位・⚠️内枠包まれ注意)"
             else:
-                h["role_label"] = "👑 1着軸 (不動の本命)"
+                h["role_label"] = "👑 鉄板連軸 (本命◎)"
         elif u in main_2nd_umabans:
+            m_pos = main_2nd_umabans.index(u)
             h["role_code"] = "MAIN_2ND"
             if box_risk in ["HIGH_BOX_RISK", "MOD_BOX_RISK"]:
                 h["role_label"] = "🚀 2列目本線 (⚠️内枠包まれ注意)"
-            elif h["myoumi"] >= 58.0 and h["odds"] >= 8.0:
-                h["role_label"] = "🚀 2列目本線 (バイアス・適性特注穴馬)"
+            elif m_pos == 0:
+                h["role_label"] = "🚀 対抗○ (単勝・1着最有力アタマ候補)"
+            elif h["stage1_rank"] <= 3:
+                h["role_label"] = f"🚀 2列目本線 (地力{h['stage1_rank']}位・実力裏付け)"
+            elif h["myoumi"] >= 56.0 and h["odds"] >= 6.0:
+                h["role_label"] = "🚀 2列目本線 (実力×妙味特注)"
             else:
                 h["role_label"] = "🚀 2列目本線 (好位・バイアス合致)"
         elif u in saver_3rd_umabans:
@@ -3539,14 +3677,24 @@ def build_betting_recommendations(horses_data: List[Dict[str, Any]]) -> Dict[str
     row2 = main_2nd_umabans
     row3 = main_2nd_umabans + saver_3rd_umabans
 
-    cands_for_val = [h for h in main_2nd_horses if h["odds"] >= 6.0 and h["myoumi"] >= 55.0]
-    value_pick = sorted(cands_for_val, key=lambda x: x["myoumi"], reverse=True)[0] if cands_for_val else None
-    tansho_list = [{"umaban": axis_umaban, "bamei": axis_horse["bamei"], "type": "本命単勝", "odds": axis_horse["odds"]}]
-    if value_pick and value_pick["umaban"] != axis_umaban:
-        tansho_list.append({"umaban": value_pick["umaban"], "bamei": value_pick["bamei"], "type": "妙味穴単勝", "odds": value_pick["odds"]})
+    # 単勝推奨：◎（本命）に加え、勝率・単勝回収率最優秀の○（対抗）を必ず採用
+    tansho_list = [{"umaban": axis_umaban, "bamei": axis_horse["bamei"], "type": "本命単勝(◎)", "odds": axis_horse["odds"]}]
+    if main_2nd_horses:
+        taikou = main_2nd_horses[0]
+        tansho_list.append({"umaban": taikou["umaban"], "bamei": taikou["bamei"], "type": "対抗アタマ単勝(○)", "odds": taikou["odds"]})
 
-    fukusho_list = [{"umaban": axis_umaban, "bamei": axis_horse["bamei"], "type": "鉄板軸", "odds": axis_horse["odds"]}]
-    for mh in sorted(main_2nd_horses, key=lambda x: x["myoumi"], reverse=True)[:2]:
+    cands_for_val = [
+        h for h in (main_2nd_horses[1:] + saver_3rd_horses)
+        if h["odds"] >= 6.0 and h["myoumi"] >= 55.5 and h["shisu"] >= 51.0
+    ]
+    if cands_for_val:
+        value_pick = sorted(cands_for_val, key=lambda x: x["myoumi"], reverse=True)[0]
+        if value_pick["umaban"] not in [x["umaban"] for x in tansho_list]:
+            tansho_list.append({"umaban": value_pick["umaban"], "bamei": value_pick["bamei"], "type": "実力妙味穴単勝", "odds": value_pick["odds"]})
+
+    # 複勝推奨：鉄板連軸◎ ＋ 2列目本線から妙味・地力上位を最大2頭
+    fukusho_list = [{"umaban": axis_umaban, "bamei": axis_horse["bamei"], "type": "鉄板複勝軸(◎)", "odds": axis_horse["odds"]}]
+    for mh in sorted(main_2nd_horses, key=lambda x: (x["myoumi"], x["shisu"]), reverse=True)[:2]:
         fukusho_list.append({"umaban": mh["umaban"], "bamei": mh["bamei"], "type": "妙味複勝", "odds": mh["odds"]})
 
     wide_combos = [f"{axis_umaban} - {u}" for u in row2]
@@ -3562,7 +3710,16 @@ def build_betting_recommendations(horses_data: List[Dict[str, Any]]) -> Dict[str
     sanrenpuku_form_combos = [f"{t[0]} - {t[1]} - {t[2]}" for t in sorted(sanrenpuku_form_set)]
 
     sanrentan_nagashi_combos = [f"{axis_umaban} → {b} → {c}" for b in row3 for c in row3 if b != c]
-    sanrentan_form_combos = [f"{a} → {b} → {c}" for a in row1 for b in row2 for c in row3 if a != b and b != c and a != c]
+
+    # 3連単フォーメーション：117重賞実績に基づき「1着：◎・○（2頭折り返し）➔ 2着：◎・○▲☆ ➔ 3着：全印」へ最適化
+    st_first = [axis_umaban] + main_2nd_umabans[:1]
+    st_second = [axis_umaban] + main_2nd_umabans
+    st_third = [axis_umaban] + row3
+    sanrentan_form_combos = [
+        f"{a} → {b} → {c}"
+        for a in st_first for b in st_second for c in st_third
+        if a != b and b != c and a != c
+    ]
 
     eliminated_details = [
         {"umaban": h["umaban"], "bamei": h["bamei"], "reason": h["role_label"], "odds": h["odds"]}
@@ -3587,7 +3744,7 @@ def build_betting_recommendations(horses_data: List[Dict[str, Any]]) -> Dict[str
         "sanrenpuku_nagashi": {"axis": axis_umaban, "targets": row3, "combos": sanrenpuku_nagashi_combos, "count": len(sanrenpuku_nagashi_combos)},
         "sanrenpuku_formation": {"row1": row1, "row2": row2, "row3": row3, "combos": sanrenpuku_form_combos, "count": len(sanrenpuku_form_combos)},
         "sanrentan_nagashi": {"first": axis_umaban, "targets": row3, "combos": sanrentan_nagashi_combos, "count": len(sanrentan_nagashi_combos)},
-        "sanrentan_formation": {"first": row1, "second": row2, "third": row3, "combos": sanrentan_form_combos, "count": len(sanrentan_form_combos)}
+        "sanrentan_formation": {"first": st_first, "second": st_second, "third": st_third, "combos": sanrentan_form_combos, "count": len(sanrentan_form_combos)}
     }
 
 
@@ -3723,7 +3880,6 @@ def diagnose_race(request: RaceRequest):
             "early_3f": early_3f_sec
         })
 
-        # ② 上り未計測馬（海外馬・地方馬・初出走馬）は舞台基準値で中立補完（time_diff = 0.0）
         course_up_times = h_stats.get('course_up_times', {}).get(course_key, [])
         if course_up_times:
             course_up = float(np.mean(course_up_times))
@@ -3750,6 +3906,10 @@ def diagnose_race(request: RaceRequest):
         s1_ped_mult, s2_ped_mult, ped_label, dist_badges = evaluate_pedigree_and_distance_aptitude(
             horse.bamei, request.course_type, request.distance, request.track_condition, request.cushion_value, request.expected_pace
         )
+        overseas_s1_mult, overseas_s2_mult, overseas_badges, is_foreign_trained = evaluate_overseas_g1_aptitude(horse.bamei)
+        s1_ped_mult = float(np.clip(s1_ped_mult * overseas_s1_mult, 0.90, 1.12))
+        s2_ped_mult = float(np.clip(s2_ped_mult * overseas_s2_mult, 0.88, 1.16))
+
         course_turn_mult, course_badges = evaluate_course_turn_and_slope_aptitude(
             horse.bamei, place_code, request.course_type, request.distance
         )
@@ -3762,6 +3922,11 @@ def diagnose_race(request: RaceRequest):
             horse.bamei, horse.bataijuu, horse.kinryou, horse.condition_override,
             request.course_type, request.track_condition, request.cushion_value, place_code
         )
+        # 海外調教馬（欧州の軽量馬等）に対するJRA基準の小柄・斤量減点を緩和
+        if is_foreign_trained and physique_mult < 1.0:
+            physique_mult = max(physique_mult, 0.995)
+            physique_badges = [b for b in physique_badges if "小柄" not in b]
+
         matchup_mult, matchup_label = direct_matchup_map.get(horse.bamei, (1.000, ""))
 
         rot_mult = float(horse.rotation_mult) if horse.rotation_mult else 1.00
@@ -3811,6 +3976,7 @@ def diagnose_race(request: RaceRequest):
             "power_score": power_score, "makuri_flag": makuri_flag, "early_3f_sec": early_3f_sec,
             "h_pci": h_pci, "h_pci_type": h_pci_type, "time_diff": time_diff,
             "time_limit_mult": time_limit_mult, "s2_ped_mult": s2_ped_mult, "ped_label": ped_label,
+            "overseas_badges": overseas_badges, "is_foreign_trained": is_foreign_trained,
             "dist_badges": dist_badges, "course_turn_mult": course_turn_mult, "course_badges": course_badges,
             "rebound_mult": rebound_mult, "rebound_badges": rebound_badges,
             "physique_mult": physique_mult, "physique_badges": physique_badges,
@@ -3841,6 +4007,9 @@ def diagnose_race(request: RaceRequest):
             track_cond=request.track_condition, fav_closer_skew=fav_closer_skew,
             first_corner_type=first_corner_type, avg_kinryou=avg_kinryou
         )
+        # 海外調教馬（通過順未計測で仮脚質扱い）に対する最内包まれ過剰減点を緩和
+        if item["is_foreign_trained"] and box_risk_level in ["HIGH_BOX_RISK", "MOD_BOX_RISK"]:
+            tactical_mult = max(tactical_mult, 0.990)
 
         final_score, bias_mult, pace_mult, cond_mult = calculate_comprehensive_score(
             item["raw_pred"], horse, item["power_score"], item["makuri_flag"],
@@ -3857,7 +4026,7 @@ def diagnose_race(request: RaceRequest):
             distance=request.distance, odds_available=odds_available, avg_kinryou=avg_kinryou
         )
 
-        all_badges: List[str] = list(tactical_badges)
+        all_badges: List[str] = list(item["overseas_badges"]) + list(tactical_badges)
         matchup_list = [item["matchup_label"]] if item["matchup_label"] else []
         for b_extra in (item["dist_badges"] + matchup_list + item["course_badges"] + item["rebound_badges"] + item["physique_badges"]):
             if b_extra and b_extra not in all_badges:
@@ -3905,12 +4074,17 @@ def diagnose_race(request: RaceRequest):
     for h, exp_s in zip(horses_data, exp_scores):
         h["norm_win_prob"] = round(float(exp_s / sum_exp), 4)
 
+    # 新・実戦仕様 妙味指数（117重賞バックテスト最適化版）
+    # オッズ過大評価を解消し、「実際に3着内へ来る中穴・地力裏付け馬」が上位に来るよう調整
     myoumi_values = []
     for h in horses_data:
         if h["odds"] > 0 and odds_available:
-            effective_odds = math.pow(min(float(h["odds"]), 45.0), 0.85)
-            ability_gate = 1.0 / (1.0 + math.exp(-(h["shisu"] - 48.5) / 2.2))
-            ev = h["norm_win_prob"] * effective_odds * ability_gate
+            effective_odds = math.pow(min(float(h["odds"]), 25.0), 0.38)
+            ability_gate = 1.0 / (1.0 + math.exp(-(h["shisu"] - 52.0) / 2.5))
+            s1_diff = float(h["stage1_shisu"]) - 50.0
+            jiriki_factor = float(np.clip(1.0 + (s1_diff * 0.015), 0.78, 1.12))
+            longshot_penalty = 0.72 if (float(h["odds"]) >= 35.0 and float(h["stage1_shisu"]) < 54.0) else 1.0
+            ev = h["norm_win_prob"] * effective_odds * ability_gate * jiriki_factor * longshot_penalty
             h["raw_ev"] = ev
             myoumi_values.append(ev)
         else:
