@@ -940,7 +940,333 @@ def evaluate_direct_matchups(bamei_list: List[str]) -> Dict[str, tuple[float, st
 
 # ====== ここまで main.py [Part 1/3] ======
 
-# ====== main.py [Part 2/3] Part 1のすぐ下に貼り付け（海外G1補填・世界名手・前年実績探索強化統合版） ======
+# ====== main.py [Part 2/3] 近走横並びタイム差・メンバー濃度・6大バグ修正統合版 ======
+from collections import defaultdict
+from typing import Any, Dict, List, Optional, Tuple
+
+
+def _normalize_horse_name_key(name: str) -> str:
+    s = str(name or "").strip()
+    s = re.sub(r'^[BＢブリンカー\s ・\[\]\(\)（）]+', '', s)
+    s = re.sub(r'[\s ・\[\]\(\)（）]+$', '', s)
+    return s
+
+
+def build_recent_race_level_index() -> Dict[Tuple[str, str], float]:
+    """
+    horse_history_db 全体から (日付, コース) ごとのメンバー濃度（横並びレベル補正値）を算出する。
+    ハイレベル戦（G1/重賞実績馬が多数出走）ほどプラス、手薄なメンバー戦はマイナスを返す。
+    """
+    level_map: Dict[Tuple[str, str], float] = {}
+    try:
+        race_groups: Dict[Tuple[str, str], List[float]] = defaultdict(list)
+        for bamei, h_obj in horse_history_db.items():
+            if not isinstance(h_obj, dict):
+                continue
+            recs = h_obj.get("race_records", [])
+            if not recs:
+                continue
+            vals = []
+            for r in recs[-8:]:
+                cf = infer_class_factor(r)
+                mg = infer_margin_seconds(r)
+                vals.append(float(np.clip(cf - min(mg, 2.0) * 0.14, 0.20, 1.22)))
+            horse_rep = float(np.mean(sorted(vals, reverse=True)[:2])) if vals else 0.65
+
+            for r in recs[-10:]:
+                d_s = normalize_date_str(str(r.get("date", "")))
+                c_s = str(r.get("course", ""))
+                if d_s and c_s and not c_s.startswith("99_"):
+                    race_groups[(d_s, c_s)].append(horse_rep)
+
+        for key, reps in race_groups.items():
+            if len(reps) < 3:
+                continue
+            top_reps = sorted(reps, reverse=True)[:5]
+            avg_top = float(np.mean(top_reps))
+            bonus = float(np.clip((avg_top - 0.92) * 0.28, -0.04, 0.07))
+            level_map[key] = round(bonus, 4)
+    except Exception:
+        pass
+    return level_map
+
+
+RECENT_RACE_LEVEL_MAP: Dict[Tuple[str, str], float] = build_recent_race_level_index()
+
+
+def evaluate_recent_field_relative_performance(
+    horses_list: List[Any],
+    target_race_date: Optional[datetime],
+    target_course_type: str,
+    target_distance: int
+) -> Dict[str, Dict[str, Any]]:
+    """
+    【近走限定（直近5走 かつ 240日以内）】で今回の出走馬同士の横並び強さを数値化する。
+    1. 出場馬同士の同日同コース直接・間接タイム差ネットワーク（最小二乗法・馬場差ゼロ）
+    2. 近走4走の標準化スピード指数（コース基準タイム差＋馬場差＋ペースPCI＋メンバー濃度補正）
+    を統合し、各馬の相対タイム優位度（秒）と乗数・バッジを返す。
+    """
+    if not horses_list:
+        return {}
+
+    anchor_dt = target_race_date
+    if anchor_dt is None:
+        latest_dts = []
+        for h in horses_list:
+            b_name = h.bamei if hasattr(h, "bamei") else h.get("bamei", "")
+            for r in get_active_horse_records(b_name)[-3:]:
+                dt = parse_date_str(str(r.get("date", "")))
+                if dt is not None:
+                    latest_dts.append(dt)
+        anchor_dt = max(latest_dts) if latest_dts else datetime.now()
+
+    MAX_RECENT_DAYS = 240
+    recent_runs_by_horse: Dict[str, List[Dict[str, Any]]] = {}
+    all_bameis: List[str] = []
+
+    for h in horses_list:
+        b_name = h.bamei if hasattr(h, "bamei") else h.get("bamei", "")
+        if not b_name:
+            continue
+        all_bameis.append(b_name)
+        recs = get_active_horse_records(b_name)
+        filtered = []
+        for r in reversed(recs):
+            dt = parse_date_str(str(r.get("date", "")))
+            if dt is not None and (anchor_dt - dt).days > MAX_RECENT_DAYS:
+                continue
+            filtered.append(r)
+            if len(filtered) >= 5:
+                break
+        filtered.reverse()
+        recent_runs_by_horse[b_name] = filtered
+
+    n_h = len(all_bameis)
+    idx_map = {b: i for i, b in enumerate(all_bameis)}
+
+    # 1. 近走の同日同コースレースをグルーピング（出場馬＋共通対戦相手）
+    race_entries: Dict[Tuple[str, str], List[Dict[str, Any]]] = defaultdict(list)
+
+    for b_name, recs in recent_runs_by_horse.items():
+        for run_idx, r in enumerate(recs):
+            d_s = normalize_date_str(str(r.get("date", "")))
+            c_s = str(r.get("course", ""))
+            if not d_s or not c_s:
+                continue
+            m_d = re.search(r'(\d{3,4})', c_s)
+            dist_v = float(m_d.group(1)) if m_d else 2000.0
+            t_sec = parse_time_to_seconds(str(r.get("time", "")))
+            if t_sec is not None and not is_plausible_race_time(str(r.get("time", "")), int(dist_v)):
+                t_sec = None
+            mg = infer_margin_seconds(r)
+            dt = parse_date_str(d_s)
+            days_ago = max(0, (anchor_dt - dt).days) if dt else 90
+            recency_w = math.exp(-days_ago / 140.0) * (0.65 + 0.10 * run_idx)
+            race_entries[(d_s, c_s)].append({
+                "bamei": b_name,
+                "is_target": True,
+                "t_sec": t_sec,
+                "margin": mg,
+                "dist": dist_v,
+                "weight": recency_w,
+            })
+
+    target_race_keys = set(race_entries.keys())
+    for other_bamei, h_obj in horse_history_db.items():
+        if other_bamei in idx_map or not isinstance(h_obj, dict):
+            continue
+        for r in h_obj.get("race_records", [])[-8:]:
+            d_s = normalize_date_str(str(r.get("date", "")))
+            c_s = str(r.get("course", ""))
+            if (d_s, c_s) not in target_race_keys:
+                continue
+            m_d = re.search(r'(\d{3,4})', c_s)
+            dist_v = float(m_d.group(1)) if m_d else 2000.0
+            t_sec = parse_time_to_seconds(str(r.get("time", "")))
+            if t_sec is not None and not is_plausible_race_time(str(r.get("time", "")), int(dist_v)):
+                t_sec = None
+            mg = infer_margin_seconds(r)
+            race_entries[(d_s, c_s)].append({
+                "bamei": other_bamei,
+                "is_target": False,
+                "t_sec": t_sec,
+                "margin": mg,
+                "dist": dist_v,
+                "weight": 0.45,
+            })
+
+    # 2. 直接対決・1クッション間接対決ペアから最小二乗法で相対タイム優位度（秒）を解く
+    A_rows = []
+    b_vals = []
+    w_vals = []
+    direct_beaten_names: Dict[str, List[str]] = defaultdict(list)
+    link_counts = np.zeros(n_h, dtype=float)
+
+    def _pair_time_diff_2000m(e1: Dict[str, Any], e2: Dict[str, Any]) -> Optional[float]:
+        dist = e1["dist"] if e1["dist"] > 0 else 2000.0
+        scale = 2000.0 / dist
+        if e1["t_sec"] is not None and e2["t_sec"] is not None:
+            raw_diff = (e2["t_sec"] - e1["t_sec"]) * scale
+        else:
+            raw_diff = (e2["margin"] - e1["margin"]) * scale
+        if abs(raw_diff) > 3.5:
+            return None
+        return float(np.clip(raw_diff, -1.25, 1.25))
+
+    other_horse_perf: Dict[str, List[Tuple[int, float, float]]] = defaultdict(list)
+    for (d_s, c_s), entries in race_entries.items():
+        t_entries = [e for e in entries if e["is_target"]]
+        o_entries = [e for e in entries if not e["is_target"]]
+
+        for i in range(len(t_entries)):
+            for j in range(i + 1, len(t_entries)):
+                e1, e2 = t_entries[i], t_entries[j]
+                diff_s = _pair_time_diff_2000m(e1, e2)
+                if diff_s is None:
+                    continue
+                u1, u2 = idx_map[e1["bamei"]], idx_map[e2["bamei"]]
+                row = np.zeros(n_h)
+                row[u1] = 1.0
+                row[u2] = -1.0
+                w = min(e1["weight"], e2["weight"]) * 1.2
+                A_rows.append(row)
+                b_vals.append(diff_s)
+                w_vals.append(w)
+                link_counts[u1] += 1.0
+                link_counts[u2] += 1.0
+                if diff_s >= 0.05:
+                    direct_beaten_names[e1["bamei"]].append(e2["bamei"])
+                elif diff_s <= -0.05:
+                    direct_beaten_names[e2["bamei"]].append(e1["bamei"])
+
+        for te in t_entries:
+            for oe in o_entries:
+                diff_to = _pair_time_diff_2000m(te, oe)
+                if diff_to is not None:
+                    other_horse_perf[oe["bamei"]].append((idx_map[te["bamei"]], diff_to, te["weight"]))
+
+    for o_name, perf_list in other_horse_perf.items():
+        if len(perf_list) < 2:
+            continue
+        for i in range(len(perf_list)):
+            for j in range(i + 1, len(perf_list)):
+                u1, d1, w1 = perf_list[i]
+                u2, d2, w2 = perf_list[j]
+                if u1 == u2:
+                    continue
+                indirect_diff = float(np.clip(d1 - d2, -1.10, 1.10))
+                row = np.zeros(n_h)
+                row[u1] = 1.0
+                row[u2] = -1.0
+                w = min(w1, w2) * 0.42
+                A_rows.append(row)
+                b_vals.append(indirect_diff)
+                w_vals.append(w)
+                link_counts[u1] += 0.35
+                link_counts[u2] += 0.35
+
+    rel_sec_scores = np.zeros(n_h, dtype=float)
+    if A_rows and n_h >= 2:
+        A_mat = np.array(A_rows, dtype=float)
+        b_vec = np.array(b_vals, dtype=float)
+        W_diag = np.diag(w_vals)
+        reg = np.eye(n_h) * 0.85
+        lhs = A_mat.T @ W_diag @ A_mat + reg
+        rhs = A_mat.T @ W_diag @ b_vec
+        try:
+            sol = np.linalg.solve(lhs, rhs)
+            linked_mask = link_counts > 0
+            if np.any(linked_mask):
+                sol[linked_mask] -= np.mean(sol[linked_mask])
+            rel_sec_scores = np.clip(sol, -1.10, 1.10)
+        except Exception:
+            rel_sec_scores = np.zeros(n_h, dtype=float)
+
+    # 3. 近走4走の標準化スピード指数（異条件の持ちタイム比較＋メンバー濃度）
+    std_speed_scores: Dict[str, float] = {}
+    for b_name in all_bameis:
+        recs = recent_runs_by_horse.get(b_name, [])[-4:]
+        run_ratings = []
+        run_weights = []
+        for r_i, r in enumerate(recs):
+            c_s = str(r.get("course", ""))
+            d_s = normalize_date_str(str(r.get("date", "")))
+            cf = infer_class_factor(r)
+            lvl_bonus = RECENT_RACE_LEVEL_MAP.get((d_s, c_s), 0.0)
+            mg = infer_margin_seconds(r)
+            m_d = re.search(r'(\d{3,4})', c_s)
+            dist_v = float(m_d.group(1)) if m_d else 2000.0
+            halons = max(5.0, dist_v / 200.0)
+
+            adj_mg = min(max(mg, 0.0), 2.0) * (2000.0 / dist_v)
+            base_r = (cf + lvl_bonus) - (adj_mg * 0.145)
+
+            time_bonus = 0.0
+            if not c_s.startswith("99_"):
+                raw_t = str(r.get("time", ""))
+                t_sec = parse_time_to_seconds(raw_t)
+                if t_sec is not None and is_plausible_race_time(raw_t, int(dist_v)):
+                    c_st = course_history_db.get(c_s, {})
+                    c_type_r = "ダ" if "ダ" in c_s else "芝"
+                    std_t = get_expected_standard_time(c_st, c_type_r, int(dist_v))
+                    cond_r = str(r.get("cond", "良"))
+                    cond_adj = 0.0
+                    if c_type_r == "芝":
+                        cond_adj = -0.8 if cond_r == "稍" else (-1.6 if cond_r in ["重", "不"] else 0.0)
+                    else:
+                        cond_adj = 0.4 if cond_r == "稍" else (0.9 if cond_r in ["重", "不"] else 0.0)
+
+                    s_pci = calc_single_pci(c_s, raw_t, r.get("up", ""))
+                    slow_adj = min(1.0, (s_pci - 51.5) * 0.20) if (s_pci is not None and s_pci >= 52.0) else 0.0
+
+                    eff_t = t_sec + cond_adj - slow_adj
+                    diff_per_f = (std_t - eff_t) / halons
+                    time_bonus = float(np.clip(diff_per_f * 0.22, -0.05, 0.06))
+
+            run_ratings.append(base_r + time_bonus)
+            run_weights.append(0.60 + 0.13 * r_i)
+
+        if run_ratings:
+            std_speed_scores[b_name] = float(np.average(run_ratings, weights=run_weights))
+        else:
+            std_speed_scores[b_name] = 0.72
+
+    valid_speeds = list(std_speed_scores.values())
+    mean_spd = float(np.mean(valid_speeds)) if valid_speeds else 0.75
+
+    results: Dict[str, Dict[str, Any]] = {}
+    for i, b_name in enumerate(all_bameis):
+        rel_s = float(rel_sec_scores[i])
+        spd_diff_sec = (std_speed_scores[b_name] - mean_spd) * 2.4
+
+        link_conf = min(1.0, link_counts[i] / 3.0)
+        combined_sec_adv = (rel_s * (0.65 * link_conf)) + (spd_diff_sec * (1.0 - 0.50 * link_conf))
+        combined_sec_adv = float(np.clip(combined_sec_adv, -0.85, 0.85))
+
+        mult = round(float(np.clip(1.0 + combined_sec_adv * 0.068, 0.945, 1.060)), 3)
+
+        beaten_uniq = list(dict.fromkeys(direct_beaten_names.get(b_name, [])))
+        badge = ""
+        if beaten_uniq and combined_sec_adv >= 0.12:
+            if len(beaten_uniq) == 1:
+                badge = f"🤝近走横並び優位◎(対{beaten_uniq[0]}・{combined_sec_adv:+.2f}s相当)"
+            else:
+                badge = f"🤝近走横並び優位◎(対{beaten_uniq[0]}ら{len(beaten_uniq)}頭・{combined_sec_adv:+.2f}s相当)"
+        elif combined_sec_adv >= 0.22:
+            badge = f"📊近走持ちタイム・濃度上位◎({combined_sec_adv:+.2f}s相当)"
+        elif combined_sec_adv <= -0.28:
+            badge = f"⚠️近走横並び指数劣勢({combined_sec_adv:+.2f}s相当)"
+
+        results[b_name] = {
+            "mult": mult,
+            "badge": badge,
+            "rel_sec": round(rel_s, 2),
+            "combined_sec": round(combined_sec_adv, 2),
+            "std_speed": round(std_speed_scores[b_name], 3),
+        }
+
+    return results
+
 
 def evaluate_lap_gear_aptitude(
     bamei_str: str,
@@ -953,7 +1279,7 @@ def evaluate_lap_gear_aptitude(
     power_score: float = 0.65,
     makuri_flag: bool = False
 ) -> tuple[float, str]:
-    records = get_active_horse_records(bamei_str)[-8:]
+    records = get_active_horse_records(bamei_str)[-6:]
     if not records:
         return 1.00, ""
 
@@ -978,6 +1304,9 @@ def evaluate_lap_gear_aptitude(
             cnd = str(r.get('cond', '良'))
             pci_val = calc_single_pci(c_str, r.get('time', ''), r.get('up', ''))
 
+            # 負けて最後方から上りだけ速いだけの偽瞬発力を排除（5着以内 かつ 着差0.55秒以内のみ有効）
+            is_competitive_good = (rk <= 5.0 and mg <= 0.55) or (rk <= 3.0)
+
             if cnd in ['稍', '重', '不']:
                 if rk <= 3.0 or mg <= 0.35 or (cf >= 1.12 and rk <= 5.0 and mg <= 0.45):
                     if 'ダ' in c_str:
@@ -987,15 +1316,14 @@ def evaluate_lap_gear_aptitude(
                 elif '芝' in c_str and rk >= 6.0 and mg >= 0.60 and cf <= 1.12:
                     wet_turf_bad_runs += 1
 
-            if not is_overseas and 35.0 <= up_val <= 44.0 and (ag_rk <= 3 or rk <= 2.0) and (rk <= 4.0 or mg <= 0.35):
+            if not is_overseas and 35.0 <= up_val <= 40.0 and (ag_rk <= 3 or rk <= 2.0) and (rk <= 4.0 or mg <= 0.35):
                 tough_agari_good_runs += 1
 
-            if not is_overseas and '芝' in c_str and 31.5 <= up_val <= 38.0:
-                if rk <= 5.0 or mg <= 0.5:
-                    if up_val < best_turf_up:
-                        best_turf_up = up_val
+            if not is_overseas and '芝' in c_str and 31.5 <= up_val <= 38.0 and is_competitive_good:
+                if up_val < best_turf_up:
+                    best_turf_up = up_val
 
-            if not is_overseas and ag_rk in [1, 2] and (rk <= 5.0 or mg <= 0.4):
+            if not is_overseas and ag_rk in [1, 2] and is_competitive_good:
                 agari_top2_cnt += 1
 
             if pci_val is not None and 46.5 <= pci_val <= 51.5 and (rk <= 3.0 or mg <= 0.25):
@@ -1026,10 +1354,10 @@ def evaluate_lap_gear_aptitude(
     else:
         is_fast_turf = (course_type == "芝" and track_cond == "良" and cushion_val >= 9.4)
         if is_fast_turf and best_turf_up <= 33.4:
-            gear_mult = 1.035 if agari_top2_cnt >= 1 else 1.025
-            gear_label = f"⚡極限瞬発ギア◎(最高上り{best_turf_up:.1f}秒)"
+            gear_mult = 1.032 if agari_top2_cnt >= 1 else 1.022
+            gear_label = f"⚡極限瞬発ギア◎(好走時最高上り{best_turf_up:.1f}秒)"
         elif course_type == "芝" and best_turf_up <= 33.8 and agari_top2_cnt >= 2:
-            gear_mult = 1.022
+            gear_mult = 1.020
             gear_label = f"⚡鋭伸ギア○(上り上位{agari_top2_cnt}回)"
         elif course_type == "芝" and 34.4 <= best_turf_up < 90.0 and best_turf_up >= req_up_sec + 0.35 and power_score >= 0.68:
             if expected_pace in ["S_YOIDON", "S"]:
@@ -1125,20 +1453,28 @@ def evaluate_box_in_and_lead_risk(
             else:
                 badges.append("🔥好位セーフティリード◎")
 
-        # 相対斤量（平均比 -1.0kg以下）の軽斤量好位馬のみ警戒加点
         if distance >= 2000 and (kinryou - avg_kinryou) <= -1.0 and odds >= 6.0:
             tactical_mult *= 1.016
             if "🔥前残り警戒穴(人気馬後方牽制)" not in badges:
                 badges.append("🔥軽斤量×好位粘り込み警戒")
 
+    # 中山芝2500m等（SHORT_1C）はコーナー6回＋初角まで短いため、7〜8枠の距離ロスを全脚質に適用
     if first_corner_type == "SHORT_1C" and total_horses >= 12:
-        if waku >= 7 and kyaku <= 2:
-            if is_dominant_lone_leader:
-                tactical_mult *= 0.994
-                badges.append("🛡️1強地力(初角短・外枠も克服圏)")
+        if waku >= 7:
+            if kyaku <= 2:
+                if is_dominant_lone_leader:
+                    tactical_mult *= 0.992
+                    badges.append("🛡️1強地力(初角短・外枠も克服圏)")
+                else:
+                    tactical_mult *= 0.974
+                    badges.append("⚠️初角短・外枠先行ロス注意")
             else:
-                tactical_mult *= 0.976
-                badges.append("⚠️初角短・外枠先行ロス注意")
+                if is_dominant_lone_leader:
+                    tactical_mult *= 0.994
+                    badges.append("🛡️1強地力(外回しロス克服圏)")
+                else:
+                    tactical_mult *= 0.976
+                    badges.append("⚠️初角短・大外距離ロス注意")
         elif waku <= 4 and kyaku <= 2 and outer_front_runners <= 2:
             tactical_mult *= 1.018
             badges.append("🎯初角短・内枠ロスなし好位◎")
@@ -1199,10 +1535,10 @@ WORLD_TOP_JOCKEY_BONUSES: Dict[str, Dict[str, float]] = {
 
 def evaluate_overseas_g1_aptitude(bamei_str: str) -> tuple[float, float, List[str], bool]:
     """
-    海外調教馬・海外G1実績馬に対し、JRA専用加点（上り・回り・コース・血統DB）を受けられない分の
-    フェアな中立補填を行う。日本馬（JRA出走歴2戦以上）には一切適用しない。
+    海外調教馬・海外G1実績馬に対し、JRA専用加点を受けられない分のフェアな中立補填を行う。
+    近走（直近6走）の海外比率が60%以上の外国調教馬（ゴリアット等）も確実にカバーする。
     """
-    records = get_active_horse_records(bamei_str)
+    records = get_active_horse_records(bamei_str)[-6:]
     if not records:
         return 1.000, 1.000, [], False
 
@@ -1242,8 +1578,8 @@ def evaluate_overseas_g1_aptitude(bamei_str: str) -> tuple[float, float, List[st
         elif cf >= 1.04 and rk <= 3.0:
             overseas_graded_good += 1
 
-    # 日本馬には一切影響させない（純海外調教馬、またはJRA出走1戦以下の遠征馬のみ対象）
-    is_foreign_trained = (overseas_cnt >= 1 and jra_cnt == 0) or (overseas_cnt >= 3 and jra_cnt <= 1)
+    total_c = overseas_cnt + jra_cnt
+    is_foreign_trained = (overseas_cnt >= 1 and jra_cnt == 0) or (total_c >= 3 and (overseas_cnt / float(total_c)) >= 0.60)
     if not is_foreign_trained:
         return 1.000, 1.000, [], False
 
@@ -1277,14 +1613,12 @@ def evaluate_jockey_stage_synergy(
     prof = None
     is_world_top = False
 
-    # 1. 世界トップ・短期免許騎手を優先判定（C.デムーロとM.デムーロの誤認を防止）
     for k_key, k_val in WORLD_TOP_JOCKEY_BONUSES.items():
         if k_key in clean_k:
             prof = k_val
             is_world_top = True
             break
 
-    # 2. 国内騎手DBを参照
     if not prof:
         for k_key, k_val in JOCKEY_STAGE_BONUSES.items():
             if k_key in clean_k:
@@ -1639,7 +1973,6 @@ def fetch_reference_race_benchmarks(
             if cid and cid not in cand_ids:
                 cand_ids.append(cid)
 
-        # 1. 最優先: data_list.html にある前年・同場・同Rの確定IDを先頭に配置
         if start_ts == 0.0 or (time.time() - start_ts) < 10.5:
             data_html = cached_get_html(
                 f"https://race.netkeiba.com/race/data_list.html?race_id={race_id}",
@@ -1653,7 +1986,6 @@ def fetch_reference_race_benchmarks(
                 for fid in exact_r_ids + same_place_ids + other_place_ids:
                     _add_cand(fid)
 
-        # 2. 規則生成: 土日開催の週ズレ（±2日・±4日）と開催回ズレ（±1回）を優先順で探索
         for d_diff in [0, 2, -2, 1, -1, 4, -4, 3, -3]:
             adj_day = day_num + d_diff
             if not (1 <= adj_day <= 12):
@@ -1761,11 +2093,22 @@ def extract_pedigree_from_row(row_html: str, bamei: str) -> Dict[str, str]:
     return {"sire": sire, "bms": bms}
 
 
-def fetch_and_merge_shutuba_past(race_id: str, headers: dict, bamei_list: List[str]) -> tuple[bool, int]:
+def fetch_and_merge_shutuba_past(
+    race_id: str,
+    headers: dict,
+    bamei_list: List[str],
+    umaban_to_bamei: Optional[Dict[int, str]] = None
+) -> tuple[bool, int]:
+    """
+    5走柱（shutuba_past.html）を全頭確実にマージする。
+    ブリンカー記号（B）混入による馬名不一致を防ぐため、<a>タグ優先抽出＋正規化照合＋馬番フォールバックを実装。
+    """
     place_map_rev = {'札幌':'01', '函館':'02', '福島':'03', '新潟':'04', '東京':'05', '中山':'06', '中京':'07', '京都':'08', '阪神':'09', '小倉':'10'}
     enriched_horse_count = 0
+    norm_to_exact: Dict[str, str] = {}
 
     for bamei in bamei_list:
+        norm_to_exact[_normalize_horse_name_key(bamei)] = bamei
         base_recs = copy.deepcopy(horse_history_db.get(bamei, {}).get('race_records', []))
         for r in base_recs:
             if r.get("margin") is not None:
@@ -1787,14 +2130,34 @@ def fetch_and_merge_shutuba_past(race_id: str, headers: dict, bamei_list: List[s
 
         rows = re.findall(r'<tr[^>]*class="[^"]*HorseList[^"]*"[^>]*>(.*?)</tr>', past_html, re.DOTALL | re.IGNORECASE)
         for row in rows:
-            bamei = ""
-            b_m = re.search(r'<div[^>]*class="[^"]*Horse02[^"]*"[^>]*>(.*?)</div>', row, re.IGNORECASE | re.DOTALL)
+            # 1. <a>タグから純粋な馬名を優先取得（ブリンカー記号等を除外）
+            raw_bamei = ""
+            b_m = re.search(r'<a[^>]*href="[^"]*horse/\d+[^"]*"[^>]*>(.*?)</a>', row, re.IGNORECASE | re.DOTALL)
             if not b_m:
                 b_m = re.search(r'<span[^>]*class="[^"]*HorseName[^"]*"[^>]*>(.*?)</span>', row, re.IGNORECASE | re.DOTALL)
             if not b_m:
-                b_m = re.search(r'<a[^>]*href="[^"]*horse/\d+[^"]*"[^>]*>(.*?)</a>', row, re.IGNORECASE | re.DOTALL)
+                b_m = re.search(r'<div[^>]*class="[^"]*Horse02[^"]*"[^>]*>(.*?)</div>', row, re.IGNORECASE | re.DOTALL)
             if b_m:
-                bamei = re.sub(r'<[^>]*>', '', b_m.group(1)).strip()
+                raw_bamei = re.sub(r'<[^>]*>', '', b_m.group(1)).strip()
+
+            bamei = ""
+            if raw_bamei in runtime_enriched_db:
+                bamei = raw_bamei
+            else:
+                norm_k = _normalize_horse_name_key(raw_bamei)
+                if norm_k in norm_to_exact:
+                    bamei = norm_to_exact[norm_k]
+
+            # 2. 馬番フォールバック照合
+            if not bamei and umaban_to_bamei:
+                u_m = re.search(r'<td[^>]*class="[^"]*Umaban[^"]*"[^>]*>(.*?)</td>', row, re.IGNORECASE | re.DOTALL)
+                if not u_m:
+                    u_m = re.search(r'<td[^>]*class="[^"]*Waku[^"]*"[^>]*>.*?</td>\s*<td[^>]*>(.*?)</td>', row, re.IGNORECASE | re.DOTALL)
+                if u_m:
+                    u_s = re.sub(r'<[^>]*>', '', u_m.group(1)).strip()
+                    if u_s.isdigit() and int(u_s) in umaban_to_bamei:
+                        bamei = umaban_to_bamei[int(u_s)]
+
             if not bamei or bamei not in runtime_enriched_db:
                 continue
 
@@ -2247,7 +2610,7 @@ def get_pci_label(pci_val):
 
 
 def get_horse_pci_stats(bamei_str):
-    records = get_active_horse_records(bamei_str)
+    records = get_active_horse_records(bamei_str)[-8:]
     if not records: return 50.0, "B"
     good_pcis = []
     all_pcis = []
@@ -2267,6 +2630,12 @@ def get_horse_pci_stats(bamei_str):
 
 
 def get_horse_real_stats(bamei_str) -> tuple[float, Optional[float], int, float, bool]:
+    """
+    近走（直近8走）を中心に実力スコアと適正上りタイムを算出する。
+    ・芝39.0秒以上の大敗異常値上りを除外
+    ・大敗（6着以下＆0.6秒以上差）の最後方ポツン上りボーナスを遮断
+    ・過去レースのメンバー濃度（横並びレベル）をスコアに直接反映
+    """
     records = get_active_horse_records(bamei_str)
     if not records: return 8.0, None, 0, 0.5, False
 
@@ -2279,10 +2648,20 @@ def get_horse_real_stats(bamei_str) -> tuple[float, Optional[float], int, float,
     up_list = []
     for r in records[-3:]:
         try:
-            if str(r.get('course', '')).startswith("99_"):
+            c_str_u = str(r.get('course', ''))
+            if c_str_u.startswith("99_"):
                 continue
             u = float(r.get('up', 0))
-            if 30.0 <= u <= 45.0: up_list.append(u)
+            rk_u = float(r.get('rank', 99))
+            mg_u = infer_margin_seconds(r)
+            cf_u = infer_class_factor(r)
+
+            if '芝' in c_str_u and u >= 39.0 and rk_u >= 6.0:
+                continue
+            if 30.0 <= u <= 45.0:
+                if '芝' in c_str_u and u >= 35.8 and cf_u >= 1.04 and (rk_u <= 5.0 or mg_u <= 0.50):
+                    u = 35.3
+                up_list.append(u)
         except:
             pass
     avg_agari: Optional[float] = round(float(np.mean(up_list)), 2) if up_list else None
@@ -2290,10 +2669,11 @@ def get_horse_real_stats(bamei_str) -> tuple[float, Optional[float], int, float,
     makuri_flag = False
     recent_scores = []
     career_scores = []
-    graded_floor_score = 0.0
+    g1_win_floor = 0.0
+    g1_place_floor = 0.0
     agari_rank_bonus = 0.0
 
-    scan_records = records[-12:]
+    scan_records = records[-8:]
     recent_start_idx = max(0, len(scan_records) - 5)
 
     for idx, r in enumerate(scan_records):
@@ -2315,12 +2695,15 @@ def get_horse_real_stats(bamei_str) -> tuple[float, Optional[float], int, float,
             rk = 99.0
 
         course_str = str(r.get('course', ''))
+        date_str = normalize_date_str(str(r.get('date', '')))
+        lvl_bonus = RECENT_RACE_LEVEL_MAP.get((date_str, course_str), 0.0)
+
         m_dist = re.search(r'(\d{3,4})', course_str)
         dist = float(m_dist.group(1)) if m_dist else 2000.0
 
         capped_margin = min(max(margin, 0.0), 2.0)
         adjusted_margin = capped_margin * (2000.0 / dist) if dist > 0 else capped_margin
-        run_score = float(np.clip(cf - (adjusted_margin * 0.14), 0.10, 1.22))
+        run_score = float(np.clip((cf + lvl_bonus) - (adjusted_margin * 0.14), 0.10, 1.24))
 
         if cf <= 0.68:
             run_score = min(run_score, 0.72)
@@ -2328,30 +2711,34 @@ def get_horse_real_stats(bamei_str) -> tuple[float, Optional[float], int, float,
             run_score = min(run_score, 0.80)
 
         if cf >= 1.20:
-            if rk <= 3.0 or margin <= 0.2:
-                graded_floor_score = max(graded_floor_score, 0.85)
-            elif rk <= 5.0 or margin <= 0.4:
-                graded_floor_score = max(graded_floor_score, 0.81)
+            if rk <= 1.0 or margin <= 0.05:
+                g1_win_floor = max(g1_win_floor, 0.86)
+            elif rk <= 3.0 or margin <= 0.25:
+                g1_place_floor = max(g1_place_floor, 0.82)
+            elif rk <= 5.0 or margin <= 0.45:
+                g1_place_floor = max(g1_place_floor, 0.79)
         elif cf >= 1.10:
-            if rk <= 1.0 or margin <= 0.1:
-                graded_floor_score = max(graded_floor_score, 0.82)
-            elif rk <= 3.0 or margin <= 0.3:
-                graded_floor_score = max(graded_floor_score, 0.77)
+            if rk <= 1.0 or margin <= 0.10:
+                g1_place_floor = max(g1_place_floor, 0.80)
+            elif rk <= 3.0 or margin <= 0.30:
+                g1_place_floor = max(g1_place_floor, 0.76)
 
+        is_good_finish = (rk <= 5.0 and margin <= 0.55) or (rk <= 3.0)
         ag_rk = int(r.get('agari_rank', 99))
         single_pci = calc_single_pci(course_str, r.get('time', ''), r.get('up', ''))
-        if ag_rk == 1:
-            agari_rank_bonus += 0.018 * (1.2 if cf >= 1.00 else 0.7)
-        elif ag_rk in [2, 3]:
-            agari_rank_bonus += 0.010 * (1.1 if cf >= 1.00 else 0.6)
-        elif single_pci is not None and single_pci >= 53.5 and rk <= 4.0 and cf >= 1.00:
-            agari_rank_bonus += 0.016
+        if is_good_finish:
+            if ag_rk == 1:
+                agari_rank_bonus += 0.016 * (1.2 if cf >= 1.00 else 0.7)
+            elif ag_rk in [2, 3]:
+                agari_rank_bonus += 0.009 * (1.1 if cf >= 1.00 else 0.6)
+            elif single_pci is not None and single_pci >= 53.5 and rk <= 4.0 and cf >= 1.00:
+                agari_rank_bonus += 0.014
 
         career_scores.append(run_score)
         if is_recent_5:
             recent_scores.append(run_score)
 
-    agari_rank_bonus = min(agari_rank_bonus, 0.055)
+    agari_rank_bonus = min(agari_rank_bonus, 0.048)
 
     if recent_scores:
         weights = np.linspace(1.0, 2.5, len(recent_scores))
@@ -2359,8 +2746,12 @@ def get_horse_real_stats(bamei_str) -> tuple[float, Optional[float], int, float,
         sorted_career = sorted(career_scores, reverse=True)
         top2_peak = float(np.mean(sorted_career[:2])) if len(sorted_career) >= 2 else sorted_career[0]
         base_power = (recent_weighted * 0.72) + (top2_peak * 0.28)
-        if graded_floor_score > base_power:
-            base_power = (base_power * 0.45) + (graded_floor_score * 0.55)
+
+        if g1_win_floor > base_power:
+            base_power = (base_power * 0.55) + (g1_win_floor * 0.45)
+        elif g1_place_floor > base_power:
+            base_power = (base_power * 0.68) + (g1_place_floor * 0.32)
+
         power_score = float(np.clip(base_power + agari_rank_bonus, 0.15, 1.25))
     else:
         power_score = 0.50
@@ -2858,7 +3249,8 @@ def auto_detect_track_bias(
     except Exception:
         return "フラット", "中", "manual_required", "⚠️ トラックバイアスは手動で設定してください。"
 
-# ====== ここまで main.py [Part 2/3] ======# ====== main.py [Part 3/3] 117重賞バックテスト最適化＆海外G1・世界トップ騎手対応版 ======
+# ====== ここまで main.py [Part 2/3] ======
+# ====== main.py [Part 3/3] 近走横並びタイム差ソルバー＆6大バグ修正統合版 ======
 
 class HorseData(BaseModel):
     wakuban: float
@@ -2957,6 +3349,7 @@ def fetch_race(race_id: str):
         ]
 
         bamei_to_umaban: Dict[str, int] = {}
+        umaban_to_bamei: Dict[int, str] = {}
         bamei_list: List[str] = []
         for block in horse_blocks:
             try:
@@ -2964,21 +3357,23 @@ def fetch_race(race_id: str):
                 u_str = re.sub(r'<[^>]*>', '', u_m.group(1)).strip() if u_m else ""
                 if not u_str.isdigit(): continue
                 u_num = int(u_str)
-                b_m = re.search(r'<span[^>]*class="[^"]*HorseName[^"]*"[^>]*>(.*?)</span>', block, re.IGNORECASE | re.DOTALL)
-                if not b_m: b_m = re.search(r'<a[^>]*href="[^"]*horse/\d+[^"]*"[^>]*>(.*?)</a>', block, re.IGNORECASE | re.DOTALL)
+                b_m = re.search(r'<a[^>]*href="[^"]*horse/\d+[^"]*"[^>]*>(.*?)</a>', block, re.IGNORECASE | re.DOTALL)
+                if not b_m: b_m = re.search(r'<span[^>]*class="[^"]*HorseName[^"]*"[^>]*>(.*?)</span>', block, re.IGNORECASE | re.DOTALL)
                 if b_m:
-                    b_str = re.sub(r'<[^>]*>', '', b_m.group(1)).strip()
+                    b_str = _normalize_horse_name_key(re.sub(r'<[^>]*>', '', b_m.group(1)))
                     if b_str:
                         bamei_to_umaban[b_str] = u_num
+                        umaban_to_bamei[u_num] = b_str
                         bamei_list.append(b_str)
             except:
                 continue
 
-        past_merged_ok, merged_cnt = fetch_and_merge_shutuba_past(clean_race_id, headers, bamei_list)
+        past_merged_ok, merged_cnt = fetch_and_merge_shutuba_past(
+            clean_race_id, headers, bamei_list, umaban_to_bamei=umaban_to_bamei
+        )
         hybrid_odds_map, result_weight_map, odds_status, odds_msg = fetch_hybrid_odds_and_result_weights(
             clean_race_id, html, headers, bamei_to_umaban
         )
-        direct_matchup_map = evaluate_direct_matchups(bamei_list)
 
         def get_auto_kyakushitsu(bamei_str, target_dist):
             try:
@@ -3030,12 +3425,7 @@ def fetch_race(race_id: str):
                 waku_str = re.sub(r'<[^>]*>', '', waku_m.group(1)).strip() if waku_m else ""
                 wakuban = int(waku_str) if waku_str.isdigit() else 0
 
-                bamei = f"馬番{umaban}"
-                b_m = re.search(r'<span[^>]*class="[^"]*HorseName[^"]*"[^>]*>(.*?)</span>', block, re.IGNORECASE | re.DOTALL)
-                if not b_m: b_m = re.search(r'<a[^>]*href="[^"]*horse/\d+[^"]*"[^>]*>(.*?)</a>', block, re.IGNORECASE | re.DOTALL)
-                if b_m:
-                    b_str = re.sub(r'<[^>]*>', '', b_m.group(1)).strip()
-                    if b_str: bamei = b_str
+                bamei = umaban_to_bamei.get(umaban, f"馬番{umaban}")
 
                 kishu = "不明"
                 k_m = re.search(r'<td[^>]*class="[^"]*Jockey[^"]*"[^>]*>(.*?)</td>', block, re.IGNORECASE | re.DOTALL)
@@ -3100,10 +3490,17 @@ def fetch_race(race_id: str):
                 _, physique_badges = evaluate_physique_and_load_balance(
                     bamei, weight_val, kinryou, auto_cond_code, track_type, track_condition, default_cushion, place_code
                 )
+
+                # 海外戦起因の誤爆バッジ（6着以下海外戦での僅差扱い・欧州斤量差）を除去
+                last_recs = get_active_horse_records(bamei)
+                last_is_ov = bool(last_recs and str(last_recs[-1].get("course", "")).startswith("99_"))
+                if last_is_ov:
+                    physique_badges = [b for b in physique_badges if "前走比斤量減" not in b]
+                    if zenso >= 6.0:
+                        rebound_badges = [b for b in rebound_badges if "前走重賞僅差" not in b]
                 if is_foreign_trained:
                     physique_badges = [b for b in physique_badges if "小柄" not in b]
 
-                _, matchup_label = direct_matchup_map.get(bamei, (1.000, ""))
                 rot_mult, rot_label = evaluate_rotation_aptitude(
                     bamei, target_race_date, power_score, distance
                 )
@@ -3112,8 +3509,7 @@ def fetch_race(race_id: str):
                     req_up_sec=base_req_up, power_score=power_score, makuri_flag=makuri_flag
                 )
 
-                matchup_list = [matchup_label] if matchup_label else []
-                extra_preview = " ".join(overseas_badges + dist_badges + matchup_list + course_badges + rebound_badges + physique_badges)
+                extra_preview = " ".join(overseas_badges + dist_badges + course_badges + rebound_badges + physique_badges)
                 reason_parts = [x for x in [extra_preview, auto_cond_reason, rot_label, gear_label, ped_summary] if x]
                 history_details = build_horse_history_details(bamei, place_dict)
 
@@ -3146,6 +3542,15 @@ def fetch_race(race_id: str):
         for h in horses_data:
             if not h["wakuban"] or h["wakuban"] <= 0:
                 h["wakuban"] = calc_jra_wakuban(h["umaban"], total_h)
+
+        # 近走限定・出場馬間の相対タイム差＆メンバー濃度評価をプレビュー反映
+        recent_rel_map = evaluate_recent_field_relative_performance(
+            horses_data, target_race_date, track_type, distance
+        )
+        for h in horses_data:
+            rel_info = recent_rel_map.get(h["bamei"], {})
+            if rel_info.get("badge"):
+                h["condition_reason"] = f"{rel_info['badge']} / {h['condition_reason']}"
 
         valid_odds_h = [h for h in horses_data if h.get("odds", 0) > 1.0]
         fav5 = sorted(valid_odds_h, key=lambda x: x["odds"])[:5] if len(valid_odds_h) >= 5 else horses_data[:5]
@@ -3182,9 +3587,9 @@ def fetch_race(race_id: str):
         )
 
         elapsed_sec = round(time.time() - start_ts, 1)
-        db_merge_note = f" [5走柱・海外G1補填・新妙味最適化:{merged_cnt}頭 / 取得{elapsed_sec}秒]" if past_merged_ok else f" [サーバーDB使用 / {elapsed_sec}秒]"
+        db_merge_note = f" [5走柱全頭照合・近走横並びタイム差:{merged_cnt}頭 / 取得{elapsed_sec}秒]" if past_merged_ok else f" [サーバーDB使用 / {elapsed_sec}秒]"
         weight_status = "auto_detected" if any_weight_announced else "manual_required"
-        weight_msg = f"✅ 📏ベスト距離レンジ・🌍海外G1補填・🏇世界名手・正規着差データを自動セットしました。{db_merge_note}"
+        weight_msg = f"✅ 📏近走横並びタイム差・🌍海外G1補填・🏇世界名手・正規着差データを自動セットしました。{db_merge_note}"
 
         return {
             "status": "success", "race_name": race_name, "place_name": place_name,
@@ -3216,18 +3621,19 @@ def get_time_limit_multiplier(horse_name, course_type, current_distance, expecte
     if not h_records:
         return 1.00
 
-    jra_records = [r for r in h_records if not str(r.get('course', '')).startswith('99_')]
+    jra_records = [r for r in h_records[-8:] if not str(r.get('course', '')).startswith('99_')]
     if not jra_records:
         return 1.00
 
-    total_runs = len(jra_records)
+    total_runs = len(h_records)
     has_sharp_agari = False
     for r in jra_records[-5:]:
         try:
             up_v = float(r.get('up', 99.0))
             ag_rk = int(r.get('agari_rank', 99))
             rk = float(r.get('rank', 99))
-            if (course_type == "芝" and 30.5 <= up_v <= 33.9 and rk <= 5.0) or (ag_rk <= 2 and rk <= 4.0):
+            mg = infer_margin_seconds(r)
+            if ((course_type == "芝" and 30.5 <= up_v <= 33.9 and rk <= 5.0 and mg <= 0.50) or (ag_rk <= 2 and rk <= 4.0)):
                 has_sharp_agari = True
                 break
         except:
@@ -3306,15 +3712,21 @@ def calculate_stage1_pure_score(
     power_score: float,
     time_diff_base: float,
     stage1_ped_mult: float = 1.0,
-    odds_available: bool = True
+    odds_available: bool = True,
+    recent_rel_mult: float = 1.0
 ) -> float:
-    agari_factor = 1.035 if time_diff_base <= -0.3 else (1.015 if time_diff_base <= 0.0 else (0.965 if time_diff_base >= 0.6 else 1.0))
+    # 大敗（前走6着以下）の最後方ポツン上りによる不当な上り加点を抑制
+    if horse.zenso_chakujun >= 6.0 and power_score < 0.78:
+        agari_factor = 1.005 if time_diff_base <= -0.3 else (0.975 if time_diff_base >= 0.6 else 1.0)
+    else:
+        agari_factor = 1.028 if time_diff_base <= -0.3 else (1.012 if time_diff_base <= 0.0 else (0.970 if time_diff_base >= 0.6 else 1.0))
+
     if odds_available and horse.odds > 1.0:
         market_prob = min(0.55, 0.80 / float(horse.odds))
-        base_s1 = (raw_lgb_pred_neutral * 0.36) + (power_score * 0.46) + (market_prob * 0.18)
+        base_s1 = (raw_lgb_pred_neutral * 0.34) + (power_score * 0.48) + (market_prob * 0.18)
     else:
-        base_s1 = (raw_lgb_pred_neutral * 0.44) + (power_score * 0.56)
-    return float(base_s1 * agari_factor * stage1_ped_mult)
+        base_s1 = (raw_lgb_pred_neutral * 0.42) + (power_score * 0.58)
+    return float(base_s1 * agari_factor * stage1_ped_mult * recent_rel_mult)
 
 
 def calculate_comprehensive_score(
@@ -3330,14 +3742,14 @@ def calculate_comprehensive_score(
     if odds_available and horse.odds > 1.0:
         market_prob = min(0.55, 0.80 / float(horse.odds))
         if expected_pace in ["M_JIRIKI", "M"]:
-            base_ability = (raw_lgb_pred * 0.38) + (power_score * 0.42) + (market_prob * 0.20)
+            base_ability = (raw_lgb_pred * 0.36) + (power_score * 0.44) + (market_prob * 0.20)
         else:
-            base_ability = (raw_lgb_pred * 0.42) + (power_score * 0.38) + (market_prob * 0.20)
+            base_ability = (raw_lgb_pred * 0.40) + (power_score * 0.40) + (market_prob * 0.20)
     else:
         if expected_pace in ["M_JIRIKI", "M"]:
-            base_ability = (raw_lgb_pred * 0.47) + (power_score * 0.53)
+            base_ability = (raw_lgb_pred * 0.45) + (power_score * 0.55)
         else:
-            base_ability = (raw_lgb_pred * 0.52) + (power_score * 0.48)
+            base_ability = (raw_lgb_pred * 0.50) + (power_score * 0.50)
 
     kyaku = int(round(horse.kyakushitsu))
     waku = horse.wakuban
@@ -3356,23 +3768,23 @@ def calculate_comprehensive_score(
         elif kyaku == 2: pace_mult *= 1.08
         elif kyaku == 3: pace_mult *= 1.03
         elif kyaku == 4: pace_mult *= 0.90
-        if not is_wet_turf:
-            if time_diff <= -0.3: pace_mult *= 1.06
-            elif time_diff <= 0.1: pace_mult *= 1.03
-            elif time_diff >= 0.6: pace_mult *= 0.95
+        if not is_wet_turf and kyaku >= 2:
+            if time_diff <= -0.3: pace_mult *= 1.05
+            elif time_diff <= 0.1: pace_mult *= 1.02
+            elif time_diff >= 0.6: pace_mult *= 0.96
 
     elif expected_pace == "S_LONSPA":
         if 49.0 <= h_pci <= 54.5: pace_mult *= 1.09
         elif h_pci_type == "C": pace_mult *= 1.03
         else: pace_mult *= 0.97
-        if kyaku == 1: pace_mult *= 0.98
+        if kyaku == 1: pace_mult *= 0.99
         elif kyaku == 2: pace_mult *= 1.07
         elif kyaku == 3: pace_mult *= 1.08
         elif kyaku == 4: pace_mult *= 0.96
         if makuri_flag: pace_mult *= 1.06
-        if is_fast_cushion:
-            if time_diff <= -0.25: pace_mult *= 1.045
-            elif time_diff >= 0.45: pace_mult *= 0.96
+        if is_fast_cushion and kyaku >= 2:
+            if time_diff <= -0.25: pace_mult *= 1.04
+            elif time_diff >= 0.45: pace_mult *= 0.965
 
     elif expected_pace in ["M_JIRIKI", "M"]:
         if is_wet_turf:
@@ -3389,22 +3801,23 @@ def calculate_comprehensive_score(
             elif kyaku == 3: pace_mult *= 1.01
             else: pace_mult *= 0.91
         else:
-            if kyaku == 1: pace_mult *= 0.97
+            if kyaku == 1: pace_mult *= 0.99
             elif kyaku == 2: pace_mult *= 1.06
             elif kyaku == 3: pace_mult *= 1.06
             elif kyaku == 4: pace_mult *= 0.98 if is_elite_jiriki else 0.94
 
         if power_score >= 0.72: pace_mult *= 1.05
-        if is_fast_cushion:
-            if time_diff <= -0.30: pace_mult *= 1.055
-            elif time_diff <= -0.05: pace_mult *= 1.025
-            elif time_diff >= 0.35: pace_mult *= 0.950
+        # 逃げ馬は自分でペースを作るため上りが遅くなりやすく、上り差減点を免除
+        if is_fast_cushion and kyaku >= 2:
+            if time_diff <= -0.30: pace_mult *= 1.045
+            elif time_diff <= -0.05: pace_mult *= 1.020
+            elif time_diff >= 0.35: pace_mult *= 0.965
 
     elif expected_pace == "M_LONSPA":
         if 46.0 <= h_pci <= 51.5: pace_mult *= 1.09
         elif h_pci_type == "A": pace_mult *= 1.06
         else: pace_mult *= 0.95
-        if kyaku == 1: pace_mult *= 0.93
+        if kyaku == 1: pace_mult *= 0.94
         elif kyaku == 2: pace_mult *= 1.05
         elif kyaku == 3: pace_mult *= 1.08
         elif kyaku == 4: pace_mult *= 1.02
@@ -3514,10 +3927,6 @@ def build_betting_recommendations(horses_data: List[Dict[str, Any]]) -> Dict[str
 
     axis_umaban = axis_horse["umaban"]
 
-    # 2列目本線（○・▲・☆）の選出を実戦最適化：
-    # 1) ○・▲（上位2頭）は素直に Stage2 上位（状態難・調教C除く）から選出
-    # 2) ☆（3頭目）は地雷穴馬の無理な引き上げを廃止し、「地力上位（Stage1 1〜3位）のバイアス落ち実力馬」
-    #    または「総合指数53.0以上かつ地力51.0以上の裏付け馬」を優先採用
     main_2nd_horses = []
     for h in by_stage2:
         u = h["umaban"]
@@ -3536,7 +3945,6 @@ def build_betting_recommendations(horses_data: List[Dict[str, Any]]) -> Dict[str
                 if len(main_2nd_horses) >= 2:
                     break
 
-    # ☆（2列目3番手）の選定：地力1〜3位で漏れている実力馬（総合5位付近の宝庫）を最優先で昇格
     if len(main_2nd_horses) < 3:
         s1_elite_cands = [
             h for h in by_stage1
@@ -3592,9 +4000,9 @@ def build_betting_recommendations(horses_data: List[Dict[str, Any]]) -> Dict[str
             continue
         has_special_badge = bool(h.get("lap_gear_label")) or any(
             any(k in b for k in [
-                "海外G1", "前残り", "道悪", "脚抜き", "ベスト距離", "リピーター", "巧者",
+                "海外G1", "近走横並び", "前残り", "道悪", "脚抜き", "ベスト距離", "リピーター", "巧者",
                 "巻き返し", "脚余し", "早仕掛け", "良馬場替わり", "大型馬", "ロスなし",
-                "直接対決", "非根幹", "斤量減", "2200m+"
+                "非根幹", "斤量減", "2200m+"
             ])
             for b in h.get("tactical_badges", [])
         )
@@ -3668,7 +4076,7 @@ def build_betting_recommendations(horses_data: List[Dict[str, Any]]) -> Dict[str
                 h["role_label"] = f"🛡️ 地力上位・バイアス救済 (地力{h['stage1_rank']}位)"
             else:
                 h["role_code"] = "SAVER_3RD"
-                h["role_label"] = "🛡️ 3列目押さえ (距離・直接対決・巻き返し特注)"
+                h["role_label"] = "🛡️ 3列目押さえ (距離・近走比較・巻き返し特注)"
         elif u not in eliminated_umabans:
             h["role_code"] = "OTHER"
             h["role_label"] = "静観 (指数下位)"
@@ -3677,7 +4085,6 @@ def build_betting_recommendations(horses_data: List[Dict[str, Any]]) -> Dict[str
     row2 = main_2nd_umabans
     row3 = main_2nd_umabans + saver_3rd_umabans
 
-    # 単勝推奨：◎（本命）に加え、勝率・単勝回収率最優秀の○（対抗）を必ず採用
     tansho_list = [{"umaban": axis_umaban, "bamei": axis_horse["bamei"], "type": "本命単勝(◎)", "odds": axis_horse["odds"]}]
     if main_2nd_horses:
         taikou = main_2nd_horses[0]
@@ -3692,7 +4099,6 @@ def build_betting_recommendations(horses_data: List[Dict[str, Any]]) -> Dict[str
         if value_pick["umaban"] not in [x["umaban"] for x in tansho_list]:
             tansho_list.append({"umaban": value_pick["umaban"], "bamei": value_pick["bamei"], "type": "実力妙味穴単勝", "odds": value_pick["odds"]})
 
-    # 複勝推奨：鉄板連軸◎ ＋ 2列目本線から妙味・地力上位を最大2頭
     fukusho_list = [{"umaban": axis_umaban, "bamei": axis_horse["bamei"], "type": "鉄板複勝軸(◎)", "odds": axis_horse["odds"]}]
     for mh in sorted(main_2nd_horses, key=lambda x: (x["myoumi"], x["shisu"]), reverse=True)[:2]:
         fukusho_list.append({"umaban": mh["umaban"], "bamei": mh["bamei"], "type": "妙味複勝", "odds": mh["odds"]})
@@ -3711,7 +4117,6 @@ def build_betting_recommendations(horses_data: List[Dict[str, Any]]) -> Dict[str
 
     sanrentan_nagashi_combos = [f"{axis_umaban} → {b} → {c}" for b in row3 for c in row3 if b != c]
 
-    # 3連単フォーメーション：117重賞実績に基づき「1着：◎・○（2頭折り返し）➔ 2着：◎・○▲☆ ➔ 3着：全印」へ最適化
     st_first = [axis_umaban] + main_2nd_umabans[:1]
     st_second = [axis_umaban] + main_2nd_umabans
     st_third = [axis_umaban] + row3
@@ -3861,28 +4266,43 @@ def diagnose_race(request: RaceRequest):
     fav5 = sorted(valid_odds_h, key=lambda x: x.odds)[:5] if (odds_available and len(valid_odds_h) >= 5) else request.horses[:5]
     fav_closer_skew = sum(1 for h in fav5 if int(round(h.kyakushitsu)) >= 3) >= 4
 
-    bamei_list_req = [h.bamei for h in request.horses if h.bamei]
-    direct_matchup_map = evaluate_direct_matchups(bamei_list_req)
+    # 近走限定（直近5走・240日以内）の出場馬間・相対タイム差＆メンバー濃度評価を一括算出
+    recent_rel_map = evaluate_recent_field_relative_performance(
+        request.horses, None, request.course_type, request.distance
+    )
 
     temp_items = []
     all_horses_early_info = []
 
     for horse in request.horses:
-        h_stats = horse_history_db.get(horse.bamei, {})
-        zenso, real_agari_opt, kaisuu, power_score, makuri_flag = get_horse_real_stats(horse.bamei)
-        early_3f_sec = estimate_horse_early_3f_speed(horse.bamei, request.distance)
-        effective_zenso_for_lgb = min(zenso, 5.0) if power_score >= 0.77 else zenso
+        bamei_clean = _normalize_horse_name_key(horse.bamei)
+        h_stats = horse_history_db.get(bamei_clean, {})
+        zenso, real_agari_opt, kaisuu, power_score, makuri_flag = get_horse_real_stats(bamei_clean)
+        early_3f_sec = estimate_horse_early_3f_speed(bamei_clean, request.distance)
+        kyaku_int = int(round(horse.kyakushitsu))
+
+        # ハイレベル戦の僅差敗戦や実力馬は生着順のままLightGBMで不当減点されないよう補正
+        last_recs_h = get_active_horse_records(bamei_clean)
+        last_mg = infer_margin_seconds(last_recs_h[-1]) if last_recs_h else 1.0
+        last_cf = infer_class_factor(last_recs_h[-1]) if last_recs_h else 0.85
+        if last_cf >= 1.15 and last_mg <= 0.45 and zenso >= 5.0:
+            effective_zenso_for_lgb = min(zenso, 4.0)
+        elif power_score >= 0.77:
+            effective_zenso_for_lgb = min(zenso, 5.0)
+        else:
+            effective_zenso_for_lgb = zenso
 
         all_horses_early_info.append({
             "umaban": int(horse.umaban),
             "wakuban": int(horse.wakuban),
-            "kyakushitsu": int(round(horse.kyakushitsu)),
+            "kyakushitsu": kyaku_int,
             "early_3f": early_3f_sec
         })
 
         course_up_times = h_stats.get('course_up_times', {}).get(course_key, [])
         if course_up_times:
-            course_up = float(np.mean(course_up_times))
+            valid_c_ups = [u for u in course_up_times if u < 39.0]
+            course_up = float(np.mean(valid_c_ups)) if valid_c_ups else base_req_up
             real_agari_for_lgb = real_agari_opt if real_agari_opt is not None else course_up
             time_diff_base = course_up - base_req_up
             time_diff = course_up - avg_req_up
@@ -3897,50 +4317,71 @@ def diagnose_race(request: RaceRequest):
             time_diff_base = 0.0
             time_diff = 0.0
 
+        # 逃げ馬は自らペースを作るため上りが遅くなりやすく、LightGBM入力時の上り差減点を緩和
+        if kyaku_int == 1 and time_diff > 0.2:
+            time_diff_lgb = 0.15
+            real_agari_for_lgb = avg_req_up + 0.15
+        else:
+            time_diff_lgb = time_diff
+
         kishu_enc = safe_encode('kishu', horse.kishu)
 
         time_limit_mult = get_time_limit_multiplier(
-            horse.bamei, request.course_type, request.distance,
+            bamei_clean, request.course_type, request.distance,
             expected_standard_time, request.cushion_value, request.track_condition
         )
         s1_ped_mult, s2_ped_mult, ped_label, dist_badges = evaluate_pedigree_and_distance_aptitude(
-            horse.bamei, request.course_type, request.distance, request.track_condition, request.cushion_value, request.expected_pace
+            bamei_clean, request.course_type, request.distance, request.track_condition, request.cushion_value, request.expected_pace
         )
-        overseas_s1_mult, overseas_s2_mult, overseas_badges, is_foreign_trained = evaluate_overseas_g1_aptitude(horse.bamei)
+        overseas_s1_mult, overseas_s2_mult, overseas_badges, is_foreign_trained = evaluate_overseas_g1_aptitude(bamei_clean)
         s1_ped_mult = float(np.clip(s1_ped_mult * overseas_s1_mult, 0.90, 1.12))
         s2_ped_mult = float(np.clip(s2_ped_mult * overseas_s2_mult, 0.88, 1.16))
 
         course_turn_mult, course_badges = evaluate_course_turn_and_slope_aptitude(
-            horse.bamei, place_code, request.course_type, request.distance
+            bamei_clean, place_code, request.course_type, request.distance
         )
         rebound_mult, rebound_badges = evaluate_rebound_and_class_transition(
-            horse.bamei, request.distance, horse.odds,
+            bamei_clean, request.distance, horse.odds,
             target_track_cond=request.track_condition, cushion_val=request.cushion_value,
             expected_pace=request.expected_pace
         )
         physique_mult, physique_badges = evaluate_physique_and_load_balance(
-            horse.bamei, horse.bataijuu, horse.kinryou, horse.condition_override,
+            bamei_clean, horse.bataijuu, horse.kinryou, horse.condition_override,
             request.course_type, request.track_condition, request.cushion_value, place_code
         )
-        # 海外調教馬（欧州の軽量馬等）に対するJRA基準の小柄・斤量減点を緩和
+
+        # 海外戦起因の誤爆（6着以下海外戦での僅差扱い・欧州斤量差）を除去
+        last_is_ov = bool(last_recs_h and str(last_recs_h[-1].get("course", "")).startswith("99_"))
+        if last_is_ov:
+            physique_badges = [b for b in physique_badges if "前走比斤量減" not in b]
+            if physique_mult > 1.0:
+                physique_mult = 1.000
+            if zenso >= 6.0:
+                rebound_badges = [b for b in rebound_badges if "前走重賞僅差" not in b]
+                if rebound_mult > 1.015:
+                    rebound_mult = 1.010
+
         if is_foreign_trained and physique_mult < 1.0:
             physique_mult = max(physique_mult, 0.995)
             physique_badges = [b for b in physique_badges if "小柄" not in b]
 
-        matchup_mult, matchup_label = direct_matchup_map.get(horse.bamei, (1.000, ""))
+        rel_info = recent_rel_map.get(horse.bamei) or recent_rel_map.get(bamei_clean) or {"mult": 1.000, "badge": ""}
+        matchup_mult = float(rel_info.get("mult", 1.000))
+        matchup_label = str(rel_info.get("badge", ""))
+        s1_rel_mult = float(np.clip(1.0 + (matchup_mult - 1.0) * 0.70, 0.960, 1.045))
 
         rot_mult = float(horse.rotation_mult) if horse.rotation_mult else 1.00
         rot_label = str(horse.rotation_label or "")
         if rot_mult == 1.00 and not rot_label:
-            rot_mult, rot_label = evaluate_rotation_aptitude(horse.bamei, None, power_score, request.distance)
+            rot_mult, rot_label = evaluate_rotation_aptitude(bamei_clean, None, power_score, request.distance)
 
         gear_mult, gear_label = evaluate_lap_gear_aptitude(
-            horse.bamei, request.course_type, request.distance,
+            bamei_clean, request.course_type, request.distance,
             request.cushion_value, request.track_condition, request.expected_pace,
             req_up_sec=avg_req_up, power_score=power_score, makuri_flag=makuri_flag
         )
         jockey_mult, jockey_label = evaluate_jockey_stage_synergy(
-            horse.kishu, int(horse.wakuban), int(round(horse.kyakushitsu)),
+            horse.kishu, int(horse.wakuban), kyaku_int,
             request.distance, request.cushion_value, makuri_flag, track_cond=request.track_condition
         )
 
@@ -3953,11 +4394,12 @@ def diagnose_race(request: RaceRequest):
             'track_condition_enc': cond_enc, '舞台_平均前半ペース': base_pace_f, '舞台_平均後半ペース': base_pace_l,
             '舞台_平均要求上がり': base_req_up, '過去基本脚質': horse.kyakushitsu, '前走着順': effective_zenso_for_lgb,
             '近3走_平均上がり': real_agari_for_lgb, '同舞台_平均上がり': course_up, '出走回数': kaisuu,
-            '上がりタイム差分': time_diff_base, 'kishu_enc': kishu_enc
+            '上がりタイム差分': time_diff_base if kyaku_int >= 2 else min(time_diff_base, 0.15), 'kishu_enc': kishu_enc
         }])
         raw_pred_stage1 = float(model.predict(stage1_input)[0])
         stage1_prob = calculate_stage1_pure_score(
-            raw_pred_stage1, horse, power_score, time_diff_base, s1_ped_mult, odds_available=odds_available
+            raw_pred_stage1, horse, power_score, time_diff_base, s1_ped_mult,
+            odds_available=odds_available, recent_rel_mult=s1_rel_mult
         )
 
         input_data = pd.DataFrame([{
@@ -3966,13 +4408,13 @@ def diagnose_race(request: RaceRequest):
             'track_condition_enc': cond_enc, '舞台_平均前半ペース': avg_pace_f, '舞台_平均後半ペース': avg_pace_l,
             '舞台_平均要求上がり': avg_req_up, '過去基本脚質': horse.kyakushitsu, '前走着順': effective_zenso_for_lgb,
             '近3走_平均上がり': real_agari_for_lgb, '同舞台_平均上がり': course_up, '出走回数': kaisuu,
-            '上がりタイム差分': time_diff, 'kishu_enc': kishu_enc
+            '上がりタイム差分': time_diff_lgb, 'kishu_enc': kishu_enc
         }])
         raw_pred = float(model.predict(input_data)[0])
-        h_pci, h_pci_type = get_horse_pci_stats(horse.bamei)
+        h_pci, h_pci_type = get_horse_pci_stats(bamei_clean)
 
         temp_items.append({
-            "horse": horse, "raw_pred": raw_pred, "stage1_prob": stage1_prob,
+            "horse": horse, "bamei_clean": bamei_clean, "raw_pred": raw_pred, "stage1_prob": stage1_prob,
             "power_score": power_score, "makuri_flag": makuri_flag, "early_3f_sec": early_3f_sec,
             "h_pci": h_pci, "h_pci_type": h_pci_type, "time_diff": time_diff,
             "time_limit_mult": time_limit_mult, "s2_ped_mult": s2_ped_mult, "ped_label": ped_label,
@@ -4007,7 +4449,6 @@ def diagnose_race(request: RaceRequest):
             track_cond=request.track_condition, fav_closer_skew=fav_closer_skew,
             first_corner_type=first_corner_type, avg_kinryou=avg_kinryou
         )
-        # 海外調教馬（通過順未計測で仮脚質扱い）に対する最内包まれ過剰減点を緩和
         if item["is_foreign_trained"] and box_risk_level in ["HIGH_BOX_RISK", "MOD_BOX_RISK"]:
             tactical_mult = max(tactical_mult, 0.990)
 
@@ -4028,7 +4469,7 @@ def diagnose_race(request: RaceRequest):
 
         all_badges: List[str] = list(item["overseas_badges"]) + list(tactical_badges)
         matchup_list = [item["matchup_label"]] if item["matchup_label"] else []
-        for b_extra in (item["dist_badges"] + matchup_list + item["course_badges"] + item["rebound_badges"] + item["physique_badges"]):
+        for b_extra in (matchup_list + item["dist_badges"] + item["course_badges"] + item["rebound_badges"] + item["physique_badges"]):
             if b_extra and b_extra not in all_badges:
                 all_badges.append(b_extra)
         if item["gear_label"]:
@@ -4044,11 +4485,11 @@ def diagnose_race(request: RaceRequest):
         extra_tags = [x for x in [item["gear_label"], item["jockey_label"]] if x]
         display_ped_label = (f"{item['ped_label']} [{' / '.join(extra_tags)}]" if item["ped_label"] else " / ".join(extra_tags)) if extra_tags else item["ped_label"]
 
-        history_details = build_horse_history_details(horse.bamei, place_dict)
+        history_details = build_horse_history_details(item["bamei_clean"], place_dict)
 
         horses_data.append({
             "wakuban": int(horse.wakuban),
-            "umaban": int(horse.umaban), "bamei": horse.bamei, "odds": float(horse.odds),
+            "umaban": int(horse.umaban), "bamei": item["bamei_clean"], "odds": float(horse.odds),
             "stage1_prob": item["stage1_prob"], "stage1_shisu": item["stage1_shisu"], "stage1_rank": item["stage1_rank"],
             "base_prob": final_score, "time_diff": round(item["time_diff"], 2),
             "pci": item["h_pci"], "pci_type": item["h_pci_type"], "early_3f_sec": item["early_3f_sec"],
@@ -4074,8 +4515,6 @@ def diagnose_race(request: RaceRequest):
     for h, exp_s in zip(horses_data, exp_scores):
         h["norm_win_prob"] = round(float(exp_s / sum_exp), 4)
 
-    # 新・実戦仕様 妙味指数（117重賞バックテスト最適化版）
-    # オッズ過大評価を解消し、「実際に3着内へ来る中穴・地力裏付け馬」が上位に来るよう調整
     myoumi_values = []
     for h in horses_data:
         if h["odds"] > 0 and odds_available:
