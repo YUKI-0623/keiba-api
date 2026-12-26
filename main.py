@@ -3250,7 +3250,9 @@ def auto_detect_track_bias(
         return "フラット", "中", "manual_required", "⚠️ トラックバイアスは手動で設定してください。"
 
 # ====== ここまで main.py [Part 2/3] ======
-# ====== main.py [Part 3/3] 近走横並びタイム差ソルバー＆6大バグ修正統合版 ======
+# ====== main.py [Part 3/3] 近走横並びタイム差ソルバー・6大バグ修正・Netkeiba規制対策版 ======
+import requests
+
 
 class HorseData(BaseModel):
     wakuban: float
@@ -3299,20 +3301,45 @@ def fetch_race(race_id: str):
     if not clean_race_id:
         return {"status": "error", "message": "有効なレースID（半角数字12桁）を入力してください"}
 
-    headers = {'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36'}
+    headers = {
+        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+        'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,image/webp,*/*;q=0.8',
+        'Accept-Language': 'ja,en-US;q=0.9,en;q=0.8',
+        'Referer': 'https://race.netkeiba.com/top/',
+        'Cache-Control': 'no-cache',
+    }
     html = None
-    for attempt in range(2):
-        html_cand = cached_get_html(
-            f"https://race.netkeiba.com/race/shutuba.html?race_id={clean_race_id}",
-            headers, timeout=6.0, use_cache=(attempt == 0)
-        )
-        if html_cand and ("HorseList" in html_cand or "馬番" in html_cand):
-            html = html_cand
-            break
-        time.sleep(0.3)
+    last_err = "応答なし"
+    target_url = f"https://race.netkeiba.com/race/shutuba.html?race_id={clean_race_id}"
+
+    for attempt in range(3):
+        if attempt == 0:
+            html_cand = cached_get_html(target_url, headers, timeout=8.0, use_cache=True)
+            if html_cand and ("HorseList" in html_cand or "馬番" in html_cand):
+                html = html_cand
+                break
+        try:
+            time.sleep(0.8 * (attempt + 1))
+            res = requests.get(target_url, headers=headers, timeout=10.0)
+            if res.status_code == 200:
+                raw = res.content
+                head = raw[:1200].lower()
+                text = raw.decode("utf-8", errors="ignore") if b"utf-8" in head else raw.decode("euc-jp", errors="ignore")
+                if "HorseList" in text or "馬番" in text:
+                    html = text
+                    html_response_cache[target_url] = text
+                    break
+                last_err = f"HTTP200だが馬表なし({len(text)}B)"
+            else:
+                last_err = f"HTTP {res.status_code}"
+        except Exception as req_e:
+            last_err = type(req_e).__name__
 
     if not html:
-        return {"status": "error", "message": "出馬表データが見つかりませんでした。レースIDを確認してください。"}
+        return {
+            "status": "error",
+            "message": f"出馬表を取得できませんでした（原因: {last_err}）。Netkeiba側の一時規制の可能性があります。少し置いて再試行してください。"
+        }
 
     try:
         title_match = re.search(r'<title>(.*?)</title>', html)
