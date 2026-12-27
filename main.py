@@ -939,10 +939,149 @@ def evaluate_direct_matchups(bamei_list: List[str]) -> Dict[str, tuple[float, st
     return result_map
 
 # ====== ここまで main.py [Part 1/3] ======
-
-# ====== main.py [Part 2/3] 近走横並びタイム差・メンバー濃度・6大バグ修正統合版 ======
+# ====== main.py [Part 2/3] 近走横並びタイム差・6大バグ修正・Netkeiba規制恒久対策版 ======
+import os
+import random
 from collections import defaultdict
 from typing import Any, Dict, List, Optional, Tuple
+from urllib.parse import quote
+
+import requests
+
+# --- Netkeiba規制（HTTP 400/403/429）恒久対策：レート制御・サーキットブレーカー・TTLキャッシュ ---
+_NK_LAST_REQ_TS: float = 0.0
+_NK_WAF_BLOCKED_UNTIL: float = 0.0
+_NK_LAST_ERROR: str = ""
+_NK_HTML_TTL_CACHE: Dict[str, Tuple[float, str]] = {}
+
+_NK_USER_AGENTS = [
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36",
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+]
+
+
+def is_nk_waf_throttled() -> bool:
+    return time.time() < _NK_WAF_BLOCKED_UNTIL
+
+
+def _decode_nk_bytes(raw: bytes) -> str:
+    head = raw[:1500].lower()
+    if b"utf-8" in head or b"utf8" in head:
+        return raw.decode("utf-8", errors="ignore")
+    if b"euc-jp" in head or b"euc_jp" in head:
+        return raw.decode("euc-jp", errors="ignore")
+    try:
+        return raw.decode("euc-jp")
+    except UnicodeDecodeError:
+        return raw.decode("utf-8", errors="ignore")
+
+
+def _build_nk_request_url(url: str) -> str:
+    proxy_base = os.environ.get("NETKEIBA_PROXY_URL", "").strip()
+    if not proxy_base:
+        return url
+    sep = "&" if "?" in proxy_base else "?"
+    return f"{proxy_base}{sep}url={quote(url, safe='')}"
+
+
+def cached_get_html(url: str, headers: dict, timeout: float = 4.0, use_cache: bool = True) -> Optional[str]:
+    """
+    Part 1/3 の cached_get_html を恒久対策版で上書き。
+    ・URL種別ごとのTTLキャッシュ（出馬表3分 / 5走柱60分 / 結果30分）
+    ・0.45秒インターバルのレート制御
+    ・HTTP 400/403/429時のサーキットブレーカー（サブ通信を90秒間自動停止）
+    ・取得失敗時の古いキャッシュ（stale cache）自動フォールバック
+    ・環境変数 NETKEIBA_PROXY_URL による中継プロキシ対応
+    """
+    global _NK_LAST_REQ_TS, _NK_WAF_BLOCKED_UNTIL, _NK_LAST_ERROR
+
+    now = time.time()
+    is_shutuba = "shutuba.html" in url
+    is_past = "shutuba_past.html" in url
+    is_optional = (not is_shutuba) and (not is_past)
+
+    if is_shutuba:
+        ttl_sec = 180.0
+    elif is_past:
+        ttl_sec = 3600.0
+    else:
+        ttl_sec = 1800.0
+
+    # 1. 有効期限内のキャッシュがあれば通信せず即返却
+    cached_entry = _NK_HTML_TTL_CACHE.get(url)
+    if use_cache and cached_entry is not None:
+        saved_ts, saved_html = cached_entry
+        if (now - saved_ts) <= ttl_sec:
+            return saved_html
+
+    # 2. サーキットブレーカー作動中はサブ通信をスキップして追い打ち連打を防止
+    if is_optional and now < _NK_WAF_BLOCKED_UNTIL:
+        if cached_entry is not None:
+            return cached_entry[1]
+        return None
+
+    max_attempts = 3 if is_shutuba else (2 if is_past else 1)
+    req_url = _build_nk_request_url(url)
+    last_err = "応答なし"
+
+    for attempt in range(max_attempts):
+        # レート制御（最低0.45秒 + ジッター）
+        wait_needed = 0.45 - (time.time() - _NK_LAST_REQ_TS)
+        if wait_needed > 0:
+            time.sleep(wait_needed + random.uniform(0.05, 0.15))
+        if attempt > 0:
+            time.sleep(1.2 * attempt + random.uniform(0.1, 0.4))
+
+        req_headers = {
+            "User-Agent": _NK_USER_AGENTS[(attempt + int(time.time())) % len(_NK_USER_AGENTS)],
+            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+            "Accept-Language": "ja,en-US;q=0.9,en;q=0.8",
+            "Referer": "https://race.netkeiba.com/top/",
+        }
+        if headers and "User-Agent" in headers and attempt == 0:
+            req_headers["User-Agent"] = headers["User-Agent"]
+
+        try:
+            _NK_LAST_REQ_TS = time.time()
+            # 初回は既存セッション、リトライ時はクリーンな単発リクエストでCookie由来のWAF判定を回避
+            if attempt == 0:
+                res = http_session.get(req_url, headers=req_headers, timeout=max(timeout, 6.0))
+            else:
+                res = requests.get(req_url, headers=req_headers, timeout=max(timeout, 8.0))
+
+            if res.status_code == 200:
+                text = _decode_nk_bytes(res.content)
+                if len(text) >= 500:
+                    if len(_NK_HTML_TTL_CACHE) > 200:
+                        oldest_k = min(_NK_HTML_TTL_CACHE.keys(), key=lambda k: _NK_HTML_TTL_CACHE[k][0])
+                        _NK_HTML_TTL_CACHE.pop(oldest_k, None)
+                    _NK_HTML_TTL_CACHE[url] = (time.time(), text)
+                    if len(html_response_cache) < 120:
+                        html_response_cache[url] = text
+                    _NK_LAST_ERROR = ""
+                    return text
+                last_err = f"HTTP200だが本文不足({len(text)}B)"
+            elif res.status_code in (400, 403, 429, 503):
+                last_err = f"HTTP {res.status_code}"
+                # WAF規制を検知したら90秒間サブ通信を自動停止
+                _NK_WAF_BLOCKED_UNTIL = time.time() + 90.0
+                if is_optional:
+                    break
+            else:
+                last_err = f"HTTP {res.status_code}"
+                break
+        except Exception as e:
+            last_err = type(e).__name__
+
+    _NK_LAST_ERROR = last_err
+
+    # 3. 通信失敗時でも古いキャッシュが残っていればフォールバック返却（午後ピーク対策）
+    if cached_entry is not None:
+        return cached_entry[1]
+    if url in html_response_cache:
+        return html_response_cache[url]
+    return None
 
 
 def _normalize_horse_name_key(name: str) -> str:
@@ -955,7 +1094,6 @@ def _normalize_horse_name_key(name: str) -> str:
 def build_recent_race_level_index() -> Dict[Tuple[str, str], float]:
     """
     horse_history_db 全体から (日付, コース) ごとのメンバー濃度（横並びレベル補正値）を算出する。
-    ハイレベル戦（G1/重賞実績馬が多数出走）ほどプラス、手薄なメンバー戦はマイナスを返す。
     """
     level_map: Dict[Tuple[str, str], float] = {}
     try:
@@ -1002,9 +1140,6 @@ def evaluate_recent_field_relative_performance(
 ) -> Dict[str, Dict[str, Any]]:
     """
     【近走限定（直近5走 かつ 240日以内）】で今回の出走馬同士の横並び強さを数値化する。
-    1. 出場馬同士の同日同コース直接・間接タイム差ネットワーク（最小二乗法・馬場差ゼロ）
-    2. 近走4走の標準化スピード指数（コース基準タイム差＋馬場差＋ペースPCI＋メンバー濃度補正）
-    を統合し、各馬の相対タイム優位度（秒）と乗数・バッジを返す。
     """
     if not horses_list:
         return {}
@@ -1044,7 +1179,6 @@ def evaluate_recent_field_relative_performance(
     n_h = len(all_bameis)
     idx_map = {b: i for i, b in enumerate(all_bameis)}
 
-    # 1. 近走の同日同コースレースをグルーピング（出場馬＋共通対戦相手）
     race_entries: Dict[Tuple[str, str], List[Dict[str, Any]]] = defaultdict(list)
 
     for b_name, recs in recent_runs_by_horse.items():
@@ -1095,7 +1229,6 @@ def evaluate_recent_field_relative_performance(
                 "weight": 0.45,
             })
 
-    # 2. 直接対決・1クッション間接対決ペアから最小二乗法で相対タイム優位度（秒）を解く
     A_rows = []
     b_vals = []
     w_vals = []
@@ -1182,7 +1315,6 @@ def evaluate_recent_field_relative_performance(
         except Exception:
             rel_sec_scores = np.zeros(n_h, dtype=float)
 
-    # 3. 近走4走の標準化スピード指数（異条件の持ちタイム比較＋メンバー濃度）
     std_speed_scores: Dict[str, float] = {}
     for b_name in all_bameis:
         recs = recent_runs_by_horse.get(b_name, [])[-4:]
@@ -1304,7 +1436,6 @@ def evaluate_lap_gear_aptitude(
             cnd = str(r.get('cond', '良'))
             pci_val = calc_single_pci(c_str, r.get('time', ''), r.get('up', ''))
 
-            # 負けて最後方から上りだけ速いだけの偽瞬発力を排除（5着以内 かつ 着差0.55秒以内のみ有効）
             is_competitive_good = (rk <= 5.0 and mg <= 0.55) or (rk <= 3.0)
 
             if cnd in ['稍', '重', '不']:
@@ -1458,7 +1589,6 @@ def evaluate_box_in_and_lead_risk(
             if "🔥前残り警戒穴(人気馬後方牽制)" not in badges:
                 badges.append("🔥軽斤量×好位粘り込み警戒")
 
-    # 中山芝2500m等（SHORT_1C）はコーナー6回＋初角まで短いため、7〜8枠の距離ロスを全脚質に適用
     if first_corner_type == "SHORT_1C" and total_horses >= 12:
         if waku >= 7:
             if kyaku <= 2:
@@ -1534,10 +1664,6 @@ WORLD_TOP_JOCKEY_BONUSES: Dict[str, Dict[str, float]] = {
 
 
 def evaluate_overseas_g1_aptitude(bamei_str: str) -> tuple[float, float, List[str], bool]:
-    """
-    海外調教馬・海外G1実績馬に対し、JRA専用加点を受けられない分のフェアな中立補填を行う。
-    近走（直近6走）の海外比率が60%以上の外国調教馬（ゴリアット等）も確実にカバーする。
-    """
     records = get_active_horse_records(bamei_str)[-6:]
     if not records:
         return 1.000, 1.000, [], False
@@ -1943,24 +2069,33 @@ def fetch_reference_race_benchmarks(
     race_name: str = "",
     start_ts: float = 0.0
 ) -> Dict[str, Any]:
+    """
+    規制対策スリム化版：最大3回までの探索に抑え、WAF規制検知時は即コース基準値へフォールバック。
+    """
     current_year_bench = None
     prev_year_bench = None
 
-    cur_html = cached_get_html(
-        f"https://race.netkeiba.com/race/result.html?race_id={race_id}",
-        headers, timeout=3.0
-    )
-    if cur_html:
-        current_year_bench = parse_race_result_benchmark_from_html(
-            cur_html,
-            f"今年度確定 ({race_id[:4]}年)",
-            expected_course_type=course_type,
-            expected_distance=distance,
-            expected_race_name=race_name,
-            strict_validation=False
+    if not is_nk_waf_throttled():
+        cur_html = cached_get_html(
+            f"https://race.netkeiba.com/race/result.html?race_id={race_id}",
+            headers, timeout=3.5
         )
+        if cur_html:
+            current_year_bench = parse_race_result_benchmark_from_html(
+                cur_html,
+                f"今年度確定 ({race_id[:4]}年)",
+                expected_course_type=course_type,
+                expected_distance=distance,
+                expected_race_name=race_name,
+                strict_validation=False
+            )
 
-    if len(race_id) == 12 and race_id.isdigit() and (start_ts == 0.0 or (time.time() - start_ts) < 13.5):
+    if (
+        not is_nk_waf_throttled()
+        and len(race_id) == 12
+        and race_id.isdigit()
+        and (start_ts == 0.0 or (time.time() - start_ts) < 10.0)
+    ):
         prev_year = int(race_id[:4]) - 1
         place_code = race_id[4:6]
         kai_num = int(race_id[6:8])
@@ -1973,34 +2108,31 @@ def fetch_reference_race_benchmarks(
             if cid and cid not in cand_ids:
                 cand_ids.append(cid)
 
-        if start_ts == 0.0 or (time.time() - start_ts) < 10.5:
-            data_html = cached_get_html(
-                f"https://race.netkeiba.com/race/data_list.html?race_id={race_id}",
-                headers, timeout=2.5
-            )
-            if data_html:
-                found_ids = re.findall(rf'\b({prev_year}\d{{8}})\b', data_html)
-                exact_r_ids = [fid for fid in found_ids if fid[4:6] == place_code and int(fid[10:12]) == r_num]
-                same_place_ids = [fid for fid in found_ids if fid[4:6] == place_code]
-                other_place_ids = [fid for fid in found_ids if fid[4:6] != place_code]
-                for fid in exact_r_ids + same_place_ids + other_place_ids:
-                    _add_cand(fid)
+        # 1. data_list.html から最有力1〜2件だけ拾う
+        data_html = cached_get_html(
+            f"https://race.netkeiba.com/race/data_list.html?race_id={race_id}",
+            headers, timeout=3.0
+        )
+        if data_html:
+            found_ids = re.findall(rf'\b({prev_year}\d{{8}})\b', data_html)
+            exact_r_ids = [fid for fid in found_ids if fid[4:6] == place_code and int(fid[10:12]) == r_num]
+            same_place_ids = [fid for fid in found_ids if fid[4:6] == place_code]
+            for fid in exact_r_ids + same_place_ids:
+                _add_cand(fid)
 
-        for d_diff in [0, 2, -2, 1, -1, 4, -4, 3, -3]:
+        # 2. 規則生成は同日・±2日（土日ズレ）のみに絞る
+        for d_diff in [0, 2, -2]:
             adj_day = day_num + d_diff
-            if not (1 <= adj_day <= 12):
-                continue
-            for k_diff in [0, -1, 1]:
-                adj_kai = kai_num + k_diff
-                if 1 <= adj_kai <= 6:
-                    _add_cand(f"{prev_year}{place_code}{adj_kai:02d}{adj_day:02d}{r_num:02d}")
+            if 1 <= adj_day <= 12:
+                _add_cand(f"{prev_year}{place_code}{kai_num:02d}{adj_day:02d}{r_num:02d}")
 
-        for cid in cand_ids[:14]:
-            if start_ts > 0.0 and (time.time() - start_ts) > 15.0:
+        # 連打防止のため最大3件まで探索
+        for cid in cand_ids[:3]:
+            if is_nk_waf_throttled() or (start_ts > 0.0 and (time.time() - start_ts) > 12.0):
                 break
             p_html = cached_get_html(
                 f"https://race.netkeiba.com/race/result.html?race_id={cid}",
-                headers, timeout=2.0
+                headers, timeout=2.5
             )
             if p_html:
                 parsed_p = parse_race_result_benchmark_from_html(
@@ -2099,10 +2231,6 @@ def fetch_and_merge_shutuba_past(
     bamei_list: List[str],
     umaban_to_bamei: Optional[Dict[int, str]] = None
 ) -> tuple[bool, int]:
-    """
-    5走柱（shutuba_past.html）を全頭確実にマージする。
-    ブリンカー記号（B）混入による馬名不一致を防ぐため、<a>タグ優先抽出＋正規化照合＋馬番フォールバックを実装。
-    """
     place_map_rev = {'札幌':'01', '函館':'02', '福島':'03', '新潟':'04', '東京':'05', '中山':'06', '中京':'07', '京都':'08', '阪神':'09', '小倉':'10'}
     enriched_horse_count = 0
     norm_to_exact: Dict[str, str] = {}
@@ -2124,13 +2252,12 @@ def fetch_and_merge_shutuba_past(
 
     try:
         url = f"https://race.netkeiba.com/race/shutuba_past.html?race_id={race_id}"
-        past_html = cached_get_html(url, headers, timeout=4.5)
+        past_html = cached_get_html(url, headers, timeout=6.0)
         if not past_html or ("Past" not in past_html and "HorseList" not in past_html):
             return False, 0
 
         rows = re.findall(r'<tr[^>]*class="[^"]*HorseList[^"]*"[^>]*>(.*?)</tr>', past_html, re.DOTALL | re.IGNORECASE)
         for row in rows:
-            # 1. <a>タグから純粋な馬名を優先取得（ブリンカー記号等を除外）
             raw_bamei = ""
             b_m = re.search(r'<a[^>]*href="[^"]*horse/\d+[^"]*"[^>]*>(.*?)</a>', row, re.IGNORECASE | re.DOTALL)
             if not b_m:
@@ -2148,7 +2275,6 @@ def fetch_and_merge_shutuba_past(
                 if norm_k in norm_to_exact:
                     bamei = norm_to_exact[norm_k]
 
-            # 2. 馬番フォールバック照合
             if not bamei and umaban_to_bamei:
                 u_m = re.search(r'<td[^>]*class="[^"]*Umaban[^"]*"[^>]*>(.*?)</td>', row, re.IGNORECASE | re.DOTALL)
                 if not u_m:
@@ -2630,12 +2756,6 @@ def get_horse_pci_stats(bamei_str):
 
 
 def get_horse_real_stats(bamei_str) -> tuple[float, Optional[float], int, float, bool]:
-    """
-    近走（直近8走）を中心に実力スコアと適正上りタイムを算出する。
-    ・芝39.0秒以上の大敗異常値上りを除外
-    ・大敗（6着以下＆0.6秒以上差）の最後方ポツン上りボーナスを遮断
-    ・過去レースのメンバー濃度（横並びレベル）をスコアに直接反映
-    """
     records = get_active_horse_records(bamei_str)
     if not records: return 8.0, None, 0, 0.5, False
 
@@ -2866,17 +2986,18 @@ def parse_finished_race_html_odds(
 def fetch_future_race_js_odds(race_id: str, headers: dict) -> tuple[Dict[int, float], str]:
     odds_map: Dict[int, float] = {}
     js_headers = {
-        'User-Agent': headers.get('User-Agent', 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36'),
+        'User-Agent': headers.get('User-Agent', _NK_USER_AGENTS[0]),
         'Referer': f'https://race.netkeiba.com/race/shutuba.html?race_id={race_id}',
         'X-Requested-With': 'XMLHttpRequest',
         'Accept': 'application/json, text/javascript, */*; q=0.01'
     }
 
-    url = f"https://race.netkeiba.com/api/api_get_jra_odds.html?pid=api_get_jra_odds&race_id={race_id}&type=1&action=init&sort=odds&compress=0&output=json"
+    raw_url = f"https://race.netkeiba.com/api/api_get_jra_odds.html?pid=api_get_jra_odds&race_id={race_id}&type=1&action=init&sort=odds&compress=0&output=json"
+    url = _build_nk_request_url(raw_url)
     api_status_str = ""
     try:
-        time.sleep(0.08)
-        resp = http_session.get(url, headers=js_headers, timeout=3.5)
+        time.sleep(0.25)
+        resp = http_session.get(url, headers=js_headers, timeout=4.5)
         if resp.status_code == 200:
             payload = resp.json()
             if isinstance(payload, dict):
@@ -2913,20 +3034,31 @@ def fetch_future_race_js_odds(race_id: str, headers: dict) -> tuple[Dict[int, fl
 def fetch_hybrid_odds_and_result_weights(
     race_id: str, shutuba_html: str, headers: dict, bamei_to_umaban: Optional[Dict[str, int]] = None
 ) -> tuple[Dict[int, float], Dict[int, tuple[float, float]], str, str]:
-    res_html = cached_get_html(
-        f"https://race.netkeiba.com/race/result.html?race_id={race_id}",
-        headers, timeout=3.5
-    )
-    if res_html:
-        html_odds, html_weights = parse_finished_race_html_odds(res_html, bamei_to_umaban)
-        if len(html_odds) >= 2:
-            return (
-                html_odds,
-                html_weights,
-                "html_result",
-                f"✅ オッズ自動取得 [終了レース・HTML形式]: レース結果HTMLから確定単勝オッズ（{len(html_odds)}頭）を反映しました。"
-            )
+    # 1. まず出馬表HTML内に埋め込まれているオッズを確認（追加通信ゼロ）
+    inline_odds: Dict[int, float] = {}
+    for m_in in re.finditer(r'id="odds-1_0*(\d+)"[^>]*>\s*(\d+\.\d+)\s*<', shutuba_html):
+        try:
+            inline_odds[int(m_in.group(1))] = float(m_in.group(2))
+        except:
+            pass
 
+    # 2. 終了レース（result.html）チェック（WAF規制中は自動スキップ）
+    if not is_nk_waf_throttled():
+        res_html = cached_get_html(
+            f"https://race.netkeiba.com/race/result.html?race_id={race_id}",
+            headers, timeout=3.5
+        )
+        if res_html:
+            html_odds, html_weights = parse_finished_race_html_odds(res_html, bamei_to_umaban)
+            if len(html_odds) >= 2:
+                return (
+                    html_odds,
+                    html_weights,
+                    "html_result",
+                    f"✅ オッズ自動取得 [終了レース・HTML形式]: レース結果HTMLから確定単勝オッズ（{len(html_odds)}頭）を反映しました。"
+                )
+
+    # 3. 未来・当日レースはJS APIから取得（WAFに引っかかりにくい）
     js_odds, js_mode = fetch_future_race_js_odds(race_id, headers)
     if len(js_odds) >= 2:
         if js_mode == "js_yoso":
@@ -2943,12 +3075,6 @@ def fetch_hybrid_odds_and_result_weights(
             f"✅ オッズ自動取得 [最新オッズ]: JS APIから単勝オッズ（{len(js_odds)}頭）を反映しました。"
         )
 
-    inline_odds: Dict[int, float] = {}
-    for m_in in re.finditer(r'id="odds-1_0*(\d+)"[^>]*>\s*(\d+\.\d+)\s*<', shutuba_html):
-        try:
-            inline_odds[int(m_in.group(1))] = float(m_in.group(2))
-        except:
-            pass
     if len(inline_odds) >= 2:
         return (
             inline_odds,
@@ -3131,6 +3257,9 @@ def auto_detect_track_bias(
     race_id: str, target_track_type: str, shutuba_html: str, rail_code: str = "", rail_msg: str = "",
     track_cond: str = "良", start_ts: float = 0.0
 ) -> tuple[str, str, str, str]:
+    """
+    規制対策スリム化版：最大3レースまでの参照に制限し、WAF規制検知時は即スキップ。
+    """
     try:
         if len(race_id) < 12 or not race_id.isdigit():
             return "フラット", "中", "manual_required", "⚠️ トラックバイアスは手動で設定してください。"
@@ -3140,13 +3269,13 @@ def auto_detect_track_bias(
         race_num = int(race_id[10:12])
         rail_suffix = f" （{rail_msg}）" if rail_msg else ""
 
-        if start_ts > 0.0 and (time.time() - start_ts) > 13.5:
-            return "フラット", "中", "manual_required", f"ℹ️ 高速レスポンス優先のためバイアス手動設定モードにしました。{rail_suffix}"
+        if is_nk_waf_throttled() or (start_ts > 0.0 and (time.time() - start_ts) > 12.5):
+            return "フラット", "中", "manual_required", f"ℹ️ 規制回避・高速レスポンス優先のためバイアス手動設定モードにしました。{rail_suffix}"
 
         weekday = detect_target_race_weekday(shutuba_html, day_num)
         is_saturday_race = (weekday == 5) or (day_num == 1)
 
-        headers = {'User-Agent': 'Mozilla/5.0'}
+        headers = {'User-Agent': _NK_USER_AGENTS[0]}
         collected_top3 = []
         sampled_same_day = 0
         sampled_prev_day = 0
@@ -3154,13 +3283,13 @@ def auto_detect_track_bias(
         if race_num >= 2:
             checked_cnt = 0
             for r_no in range(race_num - 1, 0, -1):
-                if sampled_same_day >= 3 or checked_cnt >= 4:
+                if sampled_same_day >= 2 or checked_cnt >= 3 or is_nk_waf_throttled():
                     break
-                if start_ts > 0.0 and (time.time() - start_ts) > 14.5:
+                if start_ts > 0.0 and (time.time() - start_ts) > 13.5:
                     break
                 checked_cnt += 1
                 cid = f"{prefix_8}{day_num:02d}{r_no:02d}"
-                r_html = cached_get_html(f"https://race.netkeiba.com/race/result.html?race_id={cid}", headers, timeout=2.2)
+                r_html = cached_get_html(f"https://race.netkeiba.com/race/result.html?race_id={cid}", headers, timeout=2.5)
                 if r_html is None:
                     break
                 parsed = parse_single_race_result_for_bias(r_html, target_track_type)
@@ -3170,19 +3299,19 @@ def auto_detect_track_bias(
                     collected_top3.extend(parsed)
                     sampled_same_day += 1
 
-        if sampled_same_day == 0 and day_num >= 2 and not is_saturday_race:
+        if sampled_same_day == 0 and day_num >= 2 and not is_saturday_race and not is_nk_waf_throttled():
             prev_day = day_num - 1
-            for r_no in [12, 11, 10, 9]:
-                if sampled_prev_day >= 3:
+            for r_no in [11, 10, 9]:
+                if sampled_prev_day >= 2 or is_nk_waf_throttled():
                     break
-                if start_ts > 0.0 and (time.time() - start_ts) > 14.5:
+                if start_ts > 0.0 and (time.time() - start_ts) > 13.5:
                     break
                 cid = f"{prefix_8}{prev_day:02d}{r_no:02d}"
-                r_html = cached_get_html(f"https://race.netkeiba.com/race/result.html?race_id={cid}", headers, timeout=2.2)
+                r_html = cached_get_html(f"https://race.netkeiba.com/race/result.html?race_id={cid}", headers, timeout=2.5)
                 if not r_html:
                     break
                 parsed = parse_single_race_result_for_bias(r_html, target_track_type)
-                if parsed is None and r_no == 12:
+                if parsed is None and r_no == 11:
                     break
                 if parsed:
                     collected_top3.extend(parsed)
@@ -3250,9 +3379,7 @@ def auto_detect_track_bias(
         return "フラット", "中", "manual_required", "⚠️ トラックバイアスは手動で設定してください。"
 
 # ====== ここまで main.py [Part 2/3] ======
-# ====== main.py [Part 3/3] 近走横並びタイム差ソルバー・6大バグ修正・Netkeiba規制対策版 ======
-import requests
-
+# ====== main.py [Part 3/3] B案24特徴量LightGBM対応・近走横並びタイム差・Netkeiba規制恒久対策版 ======
 
 class HorseData(BaseModel):
     wakuban: float
@@ -3291,7 +3418,70 @@ class RaceRequest(BaseModel):
 
 @app.get("/")
 def health_check():
-    return {"status": "ok", "message": "Keiba Simulator API is running."}
+    return {
+        "status": "ok",
+        "message": "Keiba Simulator API is running.",
+        "model_features": int(model.num_feature()),
+        "waf_throttled": is_nk_waf_throttled(),
+        "proxy_enabled": bool(os.environ.get("NETKEIBA_PROXY_URL", "").strip()),
+    }
+
+
+def extract_b_option_lgb_features(bamei_clean: str, target_distance: int) -> Dict[str, float]:
+    """
+    B案（24特徴量モデル）用の追加6特徴量を、最新DB＋5走柱補完履歴から算出する。
+    """
+    recs = get_active_horse_records(bamei_clean)
+    if not recs:
+        return {
+            "前走着差_秒": 1.0,
+            "近3走_平均着差_秒": 1.0,
+            "前走クラス格": 0.72,
+            "近3走_最高クラス格": 0.72,
+            "近3走_平均上がり順位": 8.0,
+            "前走距離差": 0.0,
+        }
+
+    recent3 = recs[-3:]
+
+    margins = []
+    cfs = []
+    ag_rks = []
+    for r in recent3:
+        mg = float(np.clip(infer_margin_seconds(r), 0.0, 3.0))
+        margins.append(mg)
+
+        cf_raw = r.get("class_factor")
+        if cf_raw is not None:
+            try:
+                cf_v = float(cf_raw)
+            except Exception:
+                cf_v = float(infer_class_factor(r))
+        else:
+            cf_v = float(infer_class_factor(r))
+        cfs.append(cf_v)
+
+        ar_raw = r.get("agari_rank", 99)
+        try:
+            ar_i = int(float(ar_raw))
+            if 1 <= ar_i <= 18:
+                ag_rks.append(float(ar_i))
+        except Exception:
+            pass
+
+    prev_dist = target_distance
+    m_d = re.search(r"(\d{3,4})", str(recent3[-1].get("course", "")))
+    if m_d:
+        prev_dist = int(m_d.group(1))
+
+    return {
+        "前走着差_秒": round(margins[-1], 3) if margins else 1.0,
+        "近3走_平均着差_秒": round(float(np.mean(margins)), 3) if margins else 1.0,
+        "前走クラス格": round(cfs[-1], 3) if cfs else 0.72,
+        "近3走_最高クラス格": round(float(max(cfs)), 3) if cfs else 0.72,
+        "近3走_平均上がり順位": round(float(np.mean(ag_rks)), 2) if ag_rks else 8.0,
+        "前走距離差": float(target_distance - prev_dist),
+    }
 
 
 @app.get("/fetch_race/{race_id}")
@@ -3302,43 +3492,23 @@ def fetch_race(race_id: str):
         return {"status": "error", "message": "有効なレースID（半角数字12桁）を入力してください"}
 
     headers = {
-        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
-        'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,image/webp,*/*;q=0.8',
-        'Accept-Language': 'ja,en-US;q=0.9,en;q=0.8',
-        'Referer': 'https://race.netkeiba.com/top/',
-        'Cache-Control': 'no-cache',
+        "User-Agent": _NK_USER_AGENTS[0],
+        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        "Accept-Language": "ja,en-US;q=0.9,en;q=0.8",
+        "Referer": "https://race.netkeiba.com/top/",
     }
-    html = None
-    last_err = "応答なし"
     target_url = f"https://race.netkeiba.com/race/shutuba.html?race_id={clean_race_id}"
 
-    for attempt in range(3):
-        if attempt == 0:
-            html_cand = cached_get_html(target_url, headers, timeout=8.0, use_cache=True)
-            if html_cand and ("HorseList" in html_cand or "馬番" in html_cand):
-                html = html_cand
-                break
-        try:
-            time.sleep(0.8 * (attempt + 1))
-            res = requests.get(target_url, headers=headers, timeout=10.0)
-            if res.status_code == 200:
-                raw = res.content
-                head = raw[:1200].lower()
-                text = raw.decode("utf-8", errors="ignore") if b"utf-8" in head else raw.decode("euc-jp", errors="ignore")
-                if "HorseList" in text or "馬番" in text:
-                    html = text
-                    html_response_cache[target_url] = text
-                    break
-                last_err = f"HTTP200だが馬表なし({len(text)}B)"
-            else:
-                last_err = f"HTTP {res.status_code}"
-        except Exception as req_e:
-            last_err = type(req_e).__name__
+    # Part 2/3 の恒久対策済み cached_get_html へ一本化（レート制御・自動リトライ・TTL/staleキャッシュ・プロキシ対応）
+    html = cached_get_html(target_url, headers, timeout=8.0, use_cache=True)
+    if html and ("HorseList" not in html and "馬番" not in html):
+        html = cached_get_html(target_url, headers, timeout=8.0, use_cache=False)
 
-    if not html:
+    if not html or ("HorseList" not in html and "馬番" not in html):
+        err_detail = _NK_LAST_ERROR or "馬表データなし"
         return {
             "status": "error",
-            "message": f"出馬表を取得できませんでした（原因: {last_err}）。Netkeiba側の一時規制の可能性があります。少し置いて再試行してください。"
+            "message": f"出馬表を取得できませんでした（原因: {err_detail}）。Netkeiba側の一時規制の可能性があります。1〜2分置いて再試行してください。"
         }
 
     try:
@@ -3614,9 +3784,10 @@ def fetch_race(race_id: str):
         )
 
         elapsed_sec = round(time.time() - start_ts, 1)
-        db_merge_note = f" [5走柱全頭照合・近走横並びタイム差:{merged_cnt}頭 / 取得{elapsed_sec}秒]" if past_merged_ok else f" [サーバーDB使用 / {elapsed_sec}秒]"
+        waf_note = " ※規制回避省通信モード稼働中" if is_nk_waf_throttled() else ""
+        db_merge_note = f" [5走柱全頭照合・近走横並びタイム差:{merged_cnt}頭 / 取得{elapsed_sec}秒{waf_note}]" if past_merged_ok else f" [サーバーDB使用 / {elapsed_sec}秒{waf_note}]"
         weight_status = "auto_detected" if any_weight_announced else "manual_required"
-        weight_msg = f"✅ 📏近走横並びタイム差・🌍海外G1補填・🏇世界名手・正規着差データを自動セットしました。{db_merge_note}"
+        weight_msg = f"✅ 📏近走横並びタイム差・🌍海外G1補填・🏇世界名手・B案24特徴量AIデータを自動セットしました。{db_merge_note}"
 
         return {
             "status": "success", "race_name": race_name, "place_name": place_name,
@@ -4260,6 +4431,7 @@ def diagnose_race(request: RaceRequest):
     place_code = request.race_id[4:6] if len(request.race_id) >= 6 else "05"
     course_key = f"{place_code}_{request.course_type}_{request.distance}"
     first_corner_type = get_first_corner_type(place_code, request.course_type, request.distance)
+    use_v2_features = (int(model.num_feature()) >= 24)
 
     c_stats = course_history_db.get(course_key, {})
     top3_up = c_stats.get('top3_up', [])
@@ -4415,28 +4587,36 @@ def diagnose_race(request: RaceRequest):
         t_rank = str(horse.training_rank or "B").upper()
         training_mult = TRAINING_RANK_MULTIPLIERS.get(t_rank, 1.00)
 
-        stage1_input = pd.DataFrame([{
+        b_feats = extract_b_option_lgb_features(bamei_clean, request.distance) if use_v2_features else {}
+
+        stage1_row = {
             '枠番': 4.0, '馬番': 8.0, '斤量': horse.kinryou, '馬体重_数値': 480.0,
             'distance': request.distance, 'course_type_enc': course_enc, 'weather_enc': weather_enc,
             'track_condition_enc': cond_enc, '舞台_平均前半ペース': base_pace_f, '舞台_平均後半ペース': base_pace_l,
             '舞台_平均要求上がり': base_req_up, '過去基本脚質': horse.kyakushitsu, '前走着順': effective_zenso_for_lgb,
             '近3走_平均上がり': real_agari_for_lgb, '同舞台_平均上がり': course_up, '出走回数': kaisuu,
             '上がりタイム差分': time_diff_base if kyaku_int >= 2 else min(time_diff_base, 0.15), 'kishu_enc': kishu_enc
-        }])
+        }
+        if use_v2_features:
+            stage1_row.update(b_feats)
+        stage1_input = pd.DataFrame([stage1_row])
         raw_pred_stage1 = float(model.predict(stage1_input)[0])
         stage1_prob = calculate_stage1_pure_score(
             raw_pred_stage1, horse, power_score, time_diff_base, s1_ped_mult,
             odds_available=odds_available, recent_rel_mult=s1_rel_mult
         )
 
-        input_data = pd.DataFrame([{
+        stage2_row = {
             '枠番': horse.wakuban, '馬番': horse.umaban, '斤量': horse.kinryou, '馬体重_数値': horse.bataijuu,
             'distance': request.distance, 'course_type_enc': course_enc, 'weather_enc': weather_enc,
             'track_condition_enc': cond_enc, '舞台_平均前半ペース': avg_pace_f, '舞台_平均後半ペース': avg_pace_l,
             '舞台_平均要求上がり': avg_req_up, '過去基本脚質': horse.kyakushitsu, '前走着順': effective_zenso_for_lgb,
             '近3走_平均上がり': real_agari_for_lgb, '同舞台_平均上がり': course_up, '出走回数': kaisuu,
             '上がりタイム差分': time_diff_lgb, 'kishu_enc': kishu_enc
-        }])
+        }
+        if use_v2_features:
+            stage2_row.update(b_feats)
+        input_data = pd.DataFrame([stage2_row])
         raw_pred = float(model.predict(input_data)[0])
         h_pci, h_pci_type = get_horse_pci_stats(bamei_clean)
 
