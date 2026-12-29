@@ -1,4 +1,4 @@
-# ====== main.py [Part 1/3] 先頭から貼り付け（10項目総点検・完全修正版） ======
+# ====== main.py [Part 1/3] 先頭から貼り付け（10項目総点検・完全修正版） ====
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
